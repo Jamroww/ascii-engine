@@ -7,6 +7,7 @@ import {
   type PlayerRig,
 } from './Characters';
 import { disposeModelTree, setCastShadow } from './modelUtils';
+import { applyV2SurfacePatch } from './ProceduralNormals';
 
 const PORTRAIT_SIZE = 64;
 
@@ -75,6 +76,7 @@ export class Player3D {
   constructor() {
     this.model = createPlayerTravelerModel();
     setCastShadow(this.model, true);
+    this.patchCharacterMaterials(this.model);
     this.rig = this.model.userData.rig as PlayerRig;
     this.handPivot = this.rig.weaponSocket;
     this.group.add(this.model);
@@ -85,6 +87,7 @@ export class Player3D {
 
     // Dedicated portrait rig: a second traveler instance under its own camera.
     this.portraitModel = createPlayerTravelerModel();
+    this.patchCharacterMaterials(this.portraitModel);
     this.portraitRig = this.portraitModel.userData.rig as PlayerRig;
     this.portraitScene.add(this.portraitModel);
 
@@ -155,6 +158,11 @@ export class Player3D {
 
     // Dark glossy metallic override on every non-emissive surface.
     const steel = createDarkSteelMaterial();
+    applyV2SurfacePatch(steel, {
+      normalKind: 'armor',
+      normalScale: 1.15,
+      isCharacter: true,
+    });
     scene.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       node.castShadow = true;
@@ -203,6 +211,30 @@ export class Player3D {
       }
     }
     return null;
+  }
+
+  private patchCharacterMaterials(root: THREE.Object3D): void {
+    root.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) return;
+      if (node.userData.isEmissive === true) return;
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      for (const mat of mats) {
+        if (this.isEmissive(mat)) continue;
+        if (mat instanceof THREE.MeshPhongMaterial) {
+          applyV2SurfacePatch(mat, {
+            normalKind: 'armor',
+            normalScale: mat.shininess >= 20 ? 1.15 : 0.75,
+            isCharacter: true,
+          });
+        } else if (mat instanceof THREE.MeshStandardMaterial) {
+          applyV2SurfacePatch(mat, {
+            normalKind: 'armor',
+            normalScale: 1.0,
+            isCharacter: true,
+          });
+        }
+      }
+    });
   }
 
   private isEmissive(mat: THREE.Material): boolean {

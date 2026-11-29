@@ -7,6 +7,18 @@ import { EnemyManager } from './EnemyManager';
 import { ProgressionSystem } from './ProgressionSystem';
 import { GlyphAtlas } from '../rendering/GlyphAtlas';
 import { AsciiPostProcess } from '../rendering/AsciiPostProcess';
+import {
+  createV2RenderConfig,
+  getLevelV2Defaults,
+  type V2RenderConfig,
+} from '../rendering/V2RenderConfig';
+import {
+  disposeProceduralNormals,
+  initProceduralNormals,
+  syncV2SurfaceConfig,
+  syncV2SurfaceLighting,
+  syncV2SurfacePlayer,
+} from '../rendering/ProceduralNormals';
 import { Player3D } from '../rendering/Player3D';
 import { Weapon } from '../rendering/Weapon';
 import type { WeaponAssetId } from '../rendering/Weapons';
@@ -84,14 +96,20 @@ export class Engine {
   public readonly atlas: GlyphAtlas;
   public readonly collision = new CollisionSystem();
   public readonly scene: THREE.Scene;
-  /** Depth-tested 3D grass, composited over the ASCII pass. */
+  /** Depth-tested typographic grass, composited in the V2.2 pass. */
   public readonly grassScene = new THREE.Scene();
-  /** Rain / fireflies / blight spores, rendered above the composite. */
+  /** Ground-hugging FBM fog rendered into atmoRT (Row 4 micro-ASCII). */
+  public readonly atmoScene = new THREE.Scene();
+  /** Rain / fireflies / blight spores / sunset petals, rendered above the composite. */
   public readonly weatherScene = new THREE.Scene();
   /** Dev-editor collider rings, rendered last and always on top. */
   public readonly overlayScene = new THREE.Scene();
-  /** Water plane reference, hidden during the depth-only prepass. */
+  /** Ground mesh reference, isolated into groundRT for Row 3 micro-ASCII. */
+  public groundObject: THREE.Object3D | null = null;
+  /** Water plane reference, isolated into waterBaseRT and hidden during depth prepass. */
   public waterObject: THREE.Object3D | null = null;
+  /** Locked Engine V2.2 rendering configuration. */
+  public readonly renderConfig: V2RenderConfig = createV2RenderConfig();
 
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -125,6 +143,13 @@ export class Engine {
   private activePalette: PaletteConfig = clonePalette(getLevelTheme('act1_harbor').palette);
   private readonly sunOffset = new THREE.Vector3(-16, 28, 16);
 
+  // Reusable vectors for light-view-space shadow-map texel snapping (zero shadow crawl).
+  private readonly shadowFwd = new THREE.Vector3();
+  private readonly shadowRight = new THREE.Vector3();
+  private readonly shadowUp = new THREE.Vector3();
+  private readonly shadowCenter = new THREE.Vector3();
+  private readonly worldUp = new THREE.Vector3(0, 1, 0);
+
   // Half-res transparent target capturing the mirrored player for the water
   // reflection (one lightweight draw call per frame).
   private readonly playerReflectionRT: THREE.WebGLRenderTarget;
@@ -142,8 +167,10 @@ export class Engine {
   private readonly clock = new THREE.Clock();
   private rafId: number | null = null;
 
-  // Camera lean/sway on A/D strafing, persisted and user-toggleable from the
-  // Settings tab. Defaults to OFF so movement is rock-steady out of the box.
+  // Camera follow focus + optional lean/sway on A/D strafing, persisted and
+  // user-toggleable from the Settings tab.
+  private readonly camFocus = new THREE.Vector2(0, 0);
+  private readonly prevPlayerPos = new THREE.Vector2(0, 0);
   private cameraLeanEnabled = this.loadCameraLeanEnabled();
   private leanAmount = 0;
 
@@ -217,7 +244,11 @@ export class Engine {
     this.input = new InputManager(container);
     this.atlas = new GlyphAtlas();
 
-    this.postProcess = new AsciiPostProcess(this.atlas);
+    // Generate cached mipmapped procedural normal maps once at startup.
+    initProceduralNormals(this.renderer.capabilities.getMaxAnisotropy());
+    syncV2SurfaceConfig(this.renderConfig);
+
+    this.postProcess = new AsciiPostProcess(this.atlas, this.renderConfig);
 
     this.player3D = new Player3D();
     this.scene.add(this.player3D.group);
@@ -241,7 +272,10 @@ export class Engine {
     // them (a per-frame GPU cost that caused movement stutter).
     this.renderer.shadowMap.autoUpdate = false;
 
-    this.moonLight = new THREE.DirectionalLight(0xe2eeff, 3.0);
+    this.moonLight = new THREE.DirectionalLight(
+      this.renderConfig.overallLightColor,
+      this.renderConfig.keyLightIntensity,
+    );
     this.moonLight.position.set(-16, 28, 16);
     this.moonLight.castShadow = true;
     this.moonLight.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
@@ -253,20 +287,21 @@ export class Engine {
     shadowCam.near = 1;
     shadowCam.far = 90;
     shadowCam.updateProjectionMatrix();
-    // Small negative depth bias + a normal bias keeps PCF shadows acne-free and
+    // Small negative depth bias + normal bias keeps PCF shadows acne-free and
     // lets the widened frustum never draw a seam through the viewport.
-    this.moonLight.shadow.bias = -0.0002;
-    this.moonLight.shadow.normalBias = 0.02;
+    this.moonLight.shadow.bias = -0.00045;
+    this.moonLight.shadow.normalBias = 0.032;
     this.scene.add(this.moonLight);
     this.scene.add(this.moonLight.target);
 
-    // Almost no ambient fill: unlit sides of trees/rocks/buildings drop into
-    // pure black, letting the directional moonlight carve the chiaroscuro.
-    this.hemiLight = new THREE.HemisphereLight(0x7c98b8, 0x1b2822, 0.34);
+    // Cool silver-slate sky fill with readable dark-slate ground bounce so
+    // shadowed faces of cottages, piers, and castle walls keep legible relief.
+    this.hemiLight = new THREE.HemisphereLight(0x6d88a8, 0x1c2a33, 0.68);
     this.scene.add(this.hemiLight);
 
-    // Soft, tight physically-decaying warm hip lantern (never washes the ground).
+    // Decoupled local player hip lantern (castShadow = false so walking never shifts world shadows).
     this.lanternLight = new THREE.PointLight(0xff9900, 1.0, 5.5, 2);
+    this.lanternLight.castShadow = false;
     this.lanternLight.position.set(0, 0.9, 0);
     this.scene.add(this.lanternLight);
 
@@ -313,6 +348,9 @@ export class Engine {
         getPalette: () => this.activePalette,
         setPaletteChannel: (channel, hex) => this.setPaletteChannel(channel, hex),
         resetPalette: () => this.resetPalette(),
+        getRenderConfig: () => this.getRenderConfig(),
+        setRenderConfig: (patch) => this.setRenderConfig(patch),
+        resetRenderConfig: () => this.resetRenderConfig(),
       },
       services,
     );
@@ -356,18 +394,27 @@ export class Engine {
     this.grassScene.add(layer.object3D);
   }
 
-  /** Add a layer whose object renders above the ASCII + grass composite. */
-  public addWeatherLayer(layer: IRenderLayer): void {
+  /** Add a layer whose object renders above the ASCII + grass composite (plus optional fog in atmoScene). */
+  public addWeatherLayer(layer: IRenderLayer & { fogObject3D?: THREE.Object3D }): void {
     this.layers.push(layer);
     this.weatherScene.add(layer.object3D);
+    if (layer.fogObject3D) {
+      this.atmoScene.add(layer.fogObject3D);
+    }
   }
 
-  public removeLayer(layer: IRenderLayer): void {
+  public removeLayer(layer: IRenderLayer & { fogObject3D?: THREE.Object3D }): void {
     const i = this.layers.indexOf(layer);
     if (i >= 0) this.layers.splice(i, 1);
     this.scene.remove(layer.object3D);
     this.grassScene.remove(layer.object3D);
     this.weatherScene.remove(layer.object3D);
+    if (layer.fogObject3D) {
+      this.atmoScene.remove(layer.fogObject3D);
+    }
+    if (layer.object3D === this.groundObject) {
+      this.groundObject = null;
+    }
   }
 
   public setTerrain(terrain: TerrainGrid): void {
@@ -417,7 +464,33 @@ export class Engine {
     this.sunOffset.set(theme.sunPosition.x, theme.sunPosition.y, theme.sunPosition.z);
     this.moonLight.intensity = theme.sunIntensity;
     this.hemiLight.intensity = theme.skyFillIntensity;
+    Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
+    this.applyRenderConfig();
     this.syncPalette();
+    this.updateKeyLightShadowCamera();
+  }
+
+  /** Return a snapshot of the live V2.2 rendering configuration (Settings sliders). */
+  public getRenderConfig(): V2RenderConfig {
+    return { ...this.renderConfig };
+  }
+
+  /** Live-update one or more Renderer V2.2 lookdev settings. */
+  public setRenderConfig(patch: Partial<V2RenderConfig>): void {
+    Object.assign(this.renderConfig, patch);
+    this.applyRenderConfig();
+  }
+
+  /** Restore the locked Moonlit Ruins / Sunset V2.2 defaults for the active level. */
+  public resetRenderConfig(): void {
+    Object.assign(this.renderConfig, getLevelV2Defaults(this.activeTheme.id));
+    this.applyRenderConfig();
+  }
+
+  private applyRenderConfig(): void {
+    this.postProcess.setConfig(this.renderConfig, this.renderer);
+    this.levelManager?.setRenderConfig(this.renderConfig);
+    syncV2SurfaceConfig(this.renderConfig);
   }
 
   /** Live-edit one palette channel (HSV colour wheel / Palette Studio). */
@@ -435,13 +508,25 @@ export class Engine {
   /** Push the live palette into lights, post-process and foliage. */
   private syncPalette(): void {
     const p = this.activePalette;
-    this.moonLight.color.set(p.sunColor);
-    this.hemiLight.color.set(p.skyFillColor);
-    this.hemiLight.groundColor.set(p.groundColor);
+    const sunColor = hexToColor(p.sunColor);
+    const skyFillColor = hexToColor(p.skyFillColor);
+    const groundColor = hexToColor(p.groundColor);
+
+    this.moonLight.color.copy(sunColor);
+    this.hemiLight.color.copy(skyFillColor);
+    this.hemiLight.groundColor.copy(
+      this.activeTheme.hemiGroundColor
+        ? hexToColor(this.activeTheme.hemiGroundColor)
+        : groundColor,
+    );
     this.postProcess.setBgColor(hexToColor(p.asciiVoidColor));
+    this.postProcess.setGroundColor(groundColor);
     this.postProcess.setBloomTint(hexToColor(p.bloomTint));
+    syncV2SurfaceLighting(sunColor, skyFillColor, this.sunOffset);
     this.levelManager?.setFoliageColors(hexToColor(p.foliageBase), hexToColor(p.foliageTip));
-    this.levelManager?.setGroundColor(hexToColor(p.groundColor));
+    this.levelManager?.setLightingColors(sunColor, skyFillColor);
+    this.levelManager?.setKeyLightDir(this.sunOffset);
+    this.levelManager?.setGroundColor(groundColor);
     this.levelManager?.setWaterColor(p.waterColor);
     this.levelManager?.setStructureColor(p.structureColor);
   }
@@ -456,6 +541,14 @@ export class Engine {
 
   public setPlayerPosition(x: number, y: number): void {
     this.playerPos.set(x, y);
+    this.camFocus.set(x, y);
+    this.prevPlayerPos.set(x, y);
+    this.camera.position.set(x, CAMERA_HEIGHT, -y + CAMERA_BACK);
+    this.camera.lookAt(x, LOOK_HEIGHT, -y);
+    this.camera.updateMatrixWorld(true);
+    this.updateKeyLightShadowCamera();
+    this.lanternLight.position.set(x, 0.9, -y);
+    syncV2SurfacePlayer(this.playerPos, this.camera);
   }
 
   public setSpawnPoint(x: number, y: number): void {
@@ -693,6 +786,10 @@ export class Engine {
       const elapsed = this.clock.getElapsedTime();
 
       this.update(dt, elapsed);
+      // Guarantee camera world matrices are up-to-date after follow/damping/zoom
+      // before surface uniforms, reflections, grid-lock offsets, or scene RTs run.
+      this.camera.updateMatrixWorld(true);
+      syncV2SurfacePlayer(this.playerPos, this.camera);
 
       this.player3D.renderPortrait(this.renderer, elapsed);
       for (const layer of this.layers) {
@@ -701,18 +798,21 @@ export class Engine {
 
       this.renderPlayerReflection();
 
-      // worldScene -> sceneRT -> AsciiPostProcess -> screen, then depth-tested
-      // grass, weather and the editor overlay composited on top.
-      this.postProcess.render(
-        this.renderer,
-        this.scene,
-        this.camera,
-        this.grassScene,
-        this.weatherScene,
-        this.overlayScene,
-        this.waterObject,
-        this.getCharacterObjects(),
-      );
+      // Multi-tier Engine V2.2 render pipeline: groundRT, waterBaseRT, worldRT/mask,
+      // charRT/mask, grassRT, atmoRT, black bloom, optical white bloom -> screen.
+      this.postProcess.render({
+        renderer: this.renderer,
+        worldScene: this.scene,
+        worldCamera: this.camera,
+        groundObject: this.groundObject,
+        waterObject: this.waterObject,
+        characterObjects: this.getCharacterObjects(),
+        grassScene: this.grassScene,
+        atmoScene: this.atmoScene,
+        weatherScene: this.weatherScene,
+        overlayScene: this.overlayScene,
+        playerPos: this.playerPos,
+      });
     };
     tick();
   }
@@ -1175,25 +1275,34 @@ export class Engine {
   }
 
   /**
-   * Track the tilted camera behind the player and move the moon light. When
-   * camera lean is enabled a subtle A/D banking/look-ahead is applied; when it
-   * is disabled (default) the camera tracks the player rigidly with zero
-   * roll/tilt/lag so movement stays rock-steady.
+   * Track the tilted camera behind the player and move the moon light. Uses V2.2
+   * exponential follow damping (`1 - exp(-11.5 * dt)`) with a tight rest snap so
+   * the camera settles cleanly with the player without lingering sub-pixel crawl.
    */
   private updateFollowCamera(dt: number, moveX: number): void {
-    if (this.cameraLeanEnabled) {
-      // Damped follow with a subtle horizontal lean + look-ahead on A/D.
-      const k = Math.min(1, dt * 8);
-      this.camera.position.x += (this.playerPos.x - this.camera.position.x) * k;
-      this.camera.position.y = CAMERA_HEIGHT;
-      this.camera.position.z += (-this.playerPos.y + CAMERA_BACK - this.camera.position.z) * k;
+    const followDamp = 1 - Math.exp(-11.5 * dt);
+    const dxF = this.playerPos.x - this.camFocus.x;
+    const dyF = this.playerPos.y - this.camFocus.y;
+    const playerSpeed = dt > 0 ? this.playerPos.distanceTo(this.prevPlayerPos) / dt : 0;
+    this.prevPlayerPos.copy(this.playerPos);
 
-      this.leanAmount += (moveX - this.leanAmount) * Math.min(1, dt * 6);
-      this.camera.position.x += this.leanAmount * 1.4;
+    if (Math.hypot(dxF, dyF) < 0.0008 && playerSpeed < 0.01) {
+      this.camFocus.copy(this.playerPos);
     } else {
-      // Rigid, zero-lag tracking — combined with the world-locked ASCII grid
-      // this holds the scene perfectly steady.
-      this.camera.position.set(this.playerPos.x, CAMERA_HEIGHT, -this.playerPos.y + CAMERA_BACK);
+      this.camFocus.x += dxF * followDamp;
+      this.camFocus.y += dyF * followDamp;
+    }
+
+    this.camera.position.set(this.camFocus.x, CAMERA_HEIGHT, -this.camFocus.y + CAMERA_BACK);
+
+    if (this.cameraLeanEnabled) {
+      const leanDamp = 1 - Math.exp(-10 * dt);
+      if (Math.abs(moveX - this.leanAmount) < 0.0008 && Math.abs(moveX) < 0.01) {
+        this.leanAmount = 0;
+      } else {
+        this.leanAmount += (moveX - this.leanAmount) * leanDamp;
+      }
+      this.camera.position.x += this.leanAmount * 1.4;
     }
 
     if (this.shakeTimer > 0) {
@@ -1204,28 +1313,46 @@ export class Engine {
     // Subtle directional punch from a successful parry.
     this.camera.position.x += this.punchX;
     this.camera.position.z += this.punchZ;
-    this.camera.lookAt(this.playerPos.x, LOOK_HEIGHT, -this.playerPos.y);
+    this.camera.lookAt(this.camFocus.x, LOOK_HEIGHT, -this.camFocus.y);
     if (this.cameraLeanEnabled) {
       // Subtle banking roll into the strafe direction.
       this.camera.rotateZ(this.leanAmount * -0.05);
     }
     this.camera.updateMatrixWorld(true);
 
-    // Track the moon light + its shadow frustum cleanly across the village,
-    // snapping the target to shadow-map texels so shadows never crawl/shimmer
-    // as the player walks.
-    const texelSize = (SHADOW_FRUSTUM_HALF * 2) / SHADOW_MAP_SIZE;
-    const shadowX = Math.round(this.playerPos.x / texelSize) * texelSize;
-    const shadowZ = Math.round(-this.playerPos.y / texelSize) * texelSize;
-    this.moonLight.position.set(
-      shadowX + this.sunOffset.x,
-      this.sunOffset.y,
-      shadowZ + this.sunOffset.z,
-    );
-    this.moonLight.target.position.set(shadowX, 0, shadowZ);
-    this.moonLight.target.updateMatrixWorld(true);
-
+    this.updateKeyLightShadowCamera();
     this.lanternLight.position.set(this.playerPos.x, 0.9, -this.playerPos.y);
+  }
+
+  /**
+   * Snap the primary directional light's shadow frustum in light-view space to
+   * exact shadow-map texel increments so shadows never crawl or shimmer as the
+   * camera pans across the level.
+   */
+  private updateKeyLightShadowCamera(
+    centerX = this.camFocus.x,
+    centerY = this.camFocus.y,
+  ): void {
+    const shadowCam = this.moonLight.shadow.camera;
+    const texelSizeX = (shadowCam.right - shadowCam.left) / this.moonLight.shadow.mapSize.x;
+    const texelSizeY = (shadowCam.top - shadowCam.bottom) / this.moonLight.shadow.mapSize.y;
+    this.shadowFwd.copy(this.sunOffset).normalize();
+    this.shadowRight.crossVectors(this.worldUp, this.shadowFwd).normalize();
+    this.shadowUp.crossVectors(this.shadowFwd, this.shadowRight).normalize();
+
+    this.shadowCenter.set(centerX, 0, -centerY);
+    const rSnap = Math.round(this.shadowCenter.dot(this.shadowRight) / texelSizeX) * texelSizeX;
+    const uSnap = Math.round(this.shadowCenter.dot(this.shadowUp) / texelSizeY) * texelSizeY;
+    const fSnap = Math.round(this.shadowCenter.dot(this.shadowFwd) / texelSizeX) * texelSizeX;
+
+    this.moonLight.target.position
+      .set(0, 0, 0)
+      .addScaledVector(this.shadowRight, rSnap)
+      .addScaledVector(this.shadowUp, uSnap)
+      .addScaledVector(this.shadowFwd, fSnap);
+    this.moonLight.position.copy(this.moonLight.target.position).add(this.sunOffset);
+    this.moonLight.target.updateMatrixWorld(true);
+    this.moonLight.updateMatrixWorld(true);
   }
 
   /** Start a dash in the current WASD direction (or toward the mouse if still). */
@@ -1255,6 +1382,7 @@ export class Engine {
     }
     this.dashDirX = dx;
     this.dashDirY = dy;
+    this.levelManager?.triggerWaterSplash(this.playerPos.x, this.playerPos.y, dx, dy);
   }
 
   /** Radiant Burst: heal, stun + damage nearby enemies, flare the post-process. */
@@ -1681,6 +1809,7 @@ export class Engine {
     this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z, -limit, limit);
     this.camera.lookAt(this.camera.position.x, LOOK_HEIGHT, this.camera.position.z - CAMERA_BACK);
     this.camera.updateMatrixWorld(true);
+    this.updateKeyLightShadowCamera(this.camera.position.x, -(this.camera.position.z - CAMERA_BACK));
   }
 
   private onResize = (): void => {
@@ -1708,6 +1837,7 @@ export class Engine {
     }
     this.postProcess.dispose();
     this.atlas.dispose();
+    disposeProceduralNormals();
     this.playerReflectionRT.dispose();
     this.renderer.dispose();
   }

@@ -1,13 +1,8 @@
 import * as THREE from 'three';
 import type { GlyphAtlas } from './GlyphAtlas';
+import { createV2RenderConfig, type V2RenderConfig } from './V2RenderConfig';
 
-const POST_VERTEX_SHADER = /* glsl */ `
-  void main() {
-    gl_Position = vec4(position.xy, 0.0, 1.0);
-  }
-`;
-
-const POST_UV_VERTEX_SHADER = /* glsl */ `
+const FULLSCREEN_VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vUv = uv;
@@ -15,437 +10,853 @@ const POST_UV_VERTEX_SHADER = /* glsl */ `
   }
 `;
 
-const POST_FRAGMENT_SHADER = /* glsl */ `
+// Black Bloom Seed: 4-tap box-downsampled solid world + unoccluded character silhouettes.
+const BLACK_SEED_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
-
-  uniform sampler2D uSceneTex;
+  varying vec2 vUv;
+  uniform sampler2D uWorldTex;
+  uniform sampler2D uWorldMaskTex;
   uniform sampler2D uCharTex;
-  uniform sampler2D uAtlasTex;
+  uniform sampler2D uCharMaskTex;
   uniform vec2 uResolution;
-  uniform vec2 uCellSize;
-  uniform vec2 uGridOffset;
-  uniform vec2 uSampleOffset;
+
+  float sampleSeed(vec2 uv) {
+    vec2 sUv = clamp(uv, vec2(0.0), vec2(1.0));
+    float wSolid = texture2D(uWorldMaskTex, sUv).g * step(0.5, texture2D(uWorldTex, sUv).a);
+    float cSolid = texture2D(uCharMaskTex, sUv).r * step(0.25, texture2D(uCharTex, sUv).a);
+    return max(wSolid, cSolid);
+  }
+
+  void main() {
+    // 4-tap box downsample across the full 4x4 full-res footprint so silhouette halos never pulse.
+    vec2 off = vec2(1.0) / max(uResolution, vec2(1.0));
+    float m = (
+      sampleSeed(vUv + vec2(-off.x, -off.y)) +
+      sampleSeed(vUv + vec2( off.x, -off.y)) +
+      sampleSeed(vUv + vec2(-off.x,  off.y)) +
+      sampleSeed(vUv + vec2( off.x,  off.y))
+    ) * 0.25;
+    gl_FragColor = vec4(m, m, m, 1.0);
+  }
+`;
+
+// Separable 9-tap Gaussian blur (shared by quarter-res Black Bloom and Optical White Bloom).
+const BLUR_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uInputTex;
+  uniform vec2 uTexelSize;
+  uniform vec2 uDirection;
+  uniform float uRadius;
+
+  void main() {
+    vec2 stepUv = uTexelSize * uDirection * uRadius;
+    vec3 sum = texture2D(uInputTex, vUv).rgb * 0.227027;
+    sum += texture2D(uInputTex, vUv + stepUv * 1.0).rgb * 0.1945946;
+    sum += texture2D(uInputTex, vUv - stepUv * 1.0).rgb * 0.1945946;
+    sum += texture2D(uInputTex, vUv + stepUv * 2.0).rgb * 0.1216216;
+    sum += texture2D(uInputTex, vUv - stepUv * 2.0).rgb * 0.1216216;
+    sum += texture2D(uInputTex, vUv + stepUv * 3.0).rgb * 0.054054;
+    sum += texture2D(uInputTex, vUv - stepUv * 3.0).rgb * 0.054054;
+    sum += texture2D(uInputTex, vUv + stepUv * 4.0).rgb * 0.016216;
+    sum += texture2D(uInputTex, vUv - stepUv * 4.0).rgb * 0.016216;
+    gl_FragColor = vec4(sum, 1.0);
+  }
+`;
+
+// Multi-Tier V2.2 Compositor:
+// Row 3 Ground (1.5x), Row 2/1 True-ASCII Water (1.75x), Typographic Grass,
+// Quarter-Res Black Bloom Halo, Row 0 World Solids (1x), Row 1 Entity-Locked Characters (2x),
+// Row 4 Micro-ASCII Drifting Fog (2x), plus combat burst & parry flashes.
+const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+
+  uniform sampler2D uGroundTex;
+  uniform sampler2D uWaterBaseTex;
+  uniform sampler2D uGrassTex;
+  uniform sampler2D uAtmoTex;
+  uniform sampler2D uWorldTex;
+  uniform sampler2D uWorldMaskTex;
+  uniform sampler2D uCharTex;
+  uniform sampler2D uCharMaskTex;
+  uniform sampler2D uBlackBloomTex;
+  uniform sampler2D uAtlasTex;
+
+  uniform vec2 uResolution;
+  uniform vec2 uWorldCell;
+  uniform vec2 uGroundCell;
+  uniform vec2 uWaterCell;
+  uniform vec2 uCharCell;
+  uniform vec2 uFogCell;
+  uniform vec2 uWorldGridOffset;
+  uniform vec2 uGroundGridOffset;
+  uniform vec2 uWaterGridOffset;
+  uniform vec2 uCharGridOffset;
+  uniform vec2 uFogGridOffset;
   uniform vec2 uAtlasGrid;
-  uniform float uGlyphCount;
+
+  uniform vec3 uBgColor;
+  uniform vec3 uGroundColor;
+  uniform float uGroundDetail;
+  uniform float uBlackPoint;
+  uniform float uBlackBloomStrength;
+  uniform float uGlyphSmoothing;
   uniform float uBurstGlow;
   uniform float uParryFlash;
-  uniform vec3 uBgColor;
+  uniform int uWaterMode; // 1: true-ascii, 0: hybrid smooth
+  uniform int uFogMode;   // 0: micro-ascii, 1: fine-ascii, 2: smooth
 
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
   vec3 tonemap(vec3 c) {
     c = max(c, vec3(0.0));
-    // Soft Reinhard shoulder preserves bright moon / emissive windows without
-    // crushing dark-slate buildings and trees in linear space.
     c = c / (c + vec3(0.45));
-    // Clean linear -> sRGB decode.
     return pow(c, vec3(1.0 / 2.2));
   }
 
-  vec3 sampleScene(vec2 px) {
-    vec2 uv = px / uResolution;
-    uv = clamp(uv, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
-    return texture2D(uSceneTex, uv).rgb;
+  vec2 clampPx(vec2 px) {
+    return clamp(px / uResolution, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
   }
 
-  vec4 sampleChar(vec2 px) {
-    vec2 uv = px / uResolution;
-    uv = clamp(uv, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
-    return texture2D(uCharTex, uv);
-  }
-
-  float sampleGlyph(float idx, vec2 cellUv) {
-    float gcol = mod(idx, uAtlasGrid.x);
-    float grow = floor(idx / uAtlasGrid.x);
+  float sampleGlyphRaw(float rowIdx, float colIdx, vec2 uv) {
+    vec2 safeUv = clamp(uv, vec2(0.03), vec2(0.97));
     vec2 atlasUv = vec2(
-      (gcol + cellUv.x) / uAtlasGrid.x,
-      1.0 - ((grow + 1.0 - cellUv.y) / uAtlasGrid.y)
+      (colIdx + safeUv.x) / uAtlasGrid.x,
+      1.0 - ((rowIdx + 1.0 - safeUv.y) / uAtlasGrid.y)
     );
     return texture2D(uAtlasTex, atlasUv).a;
   }
 
+  // 2x2 sub-pixel MSAA integration eliminates stroke pulsing during continuous sub-pixel panning.
+  float sampleGlyphAA(float rowIdx, float colIdx, vec2 cellUv, vec2 cellSize) {
+    vec2 d = 0.25 / max(cellSize, vec2(1.0));
+    float rawA = (
+      sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2(-d.x, -d.y)) +
+      sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2( d.x, -d.y)) +
+      sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2(-d.x,  d.y)) +
+      sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2( d.x,  d.y))
+    ) * 0.25;
+    float crispA = smoothstep(0.38, 0.58, rawA);
+    float smoothA = smoothstep(0.14, 0.76, rawA);
+    return mix(crispA, smoothA, clamp(uGlyphSmoothing, 0.0, 1.0));
+  }
+
+  // Narrow anti-pop transition prevents single-frame character flickers when luminance settles.
+  float sampleGlyph(float rowIdx, float mappedLuma, vec2 cellUv, vec2 cellSize) {
+    float f = clamp(mappedLuma, 0.0, 1.0) * (uAtlasGrid.x - 1.0);
+    float c0 = floor(f);
+    float c1 = min(uAtlasGrid.x - 1.0, c0 + 1.0);
+    float edgeBlend = smoothstep(0.36, 0.64, fract(f)) * clamp(uGlyphSmoothing, 0.0, 1.0);
+    float a0 = sampleGlyphAA(rowIdx, c0, cellUv, cellSize);
+    if (edgeBlend < 0.005) return a0;
+    float a1 = sampleGlyphAA(rowIdx, c1, cellUv, cellSize);
+    return mix(a0, a1, edgeBlend);
+  }
+
   void main() {
-    vec2 shifted = gl_FragCoord.xy - uGridOffset;
-    vec2 cell = floor(shifted / uCellSize);
-    vec2 cellUv = fract(shifted / uCellSize);
+    // ------------------------------------------------------------
+    // 1. FINE MICRO-ASCII GROUND (Row 3, groundDensity x fine, continuous world-locked)
+    // ------------------------------------------------------------
+    vec2 gShifted = gl_FragCoord.xy - uGroundGridOffset;
+    vec2 gCell = floor(gShifted / uGroundCell);
+    vec2 gCellUv = fract(gShifted / uGroundCell);
+    vec2 gBase = gCell * uGroundCell + uGroundCell * 0.5 + uGroundGridOffset;
+    vec2 gOff = uGroundCell * 0.22;
 
-    vec2 base = cell * uCellSize + uCellSize * 0.5 + uSampleOffset;
+    vec4 gRaw0 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
+    vec4 gRaw1 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
+    vec4 gRaw2 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
+    vec4 gRaw3 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
+    float gCov = (gRaw0.a + gRaw1.a + gRaw2.a + gRaw3.a) * 0.25;
+    vec3 gLin = (gRaw0.rgb + gRaw1.rgb + gRaw2.rgb + gRaw3.rgb) * 0.25;
 
-    // Tight 2x2 sub-cell average keeps fine silhouettes, rooflines and limbs
-    // razor-sharp without sub-pixel moiré shimmer (environment + characters).
-    vec3 col = vec3(0.0);
-    vec4 charAvg = vec4(0.0);
-    for (int j = 0; j < 2; j++) {
-      for (int i = 0; i < 2; i++) {
-        vec2 off = (vec2(float(i), float(j)) * 2.0 - 1.0) * (uCellSize * 0.18);
-        col += sampleScene(base + off);
-        charAvg += sampleChar(base + off);
+    // Preserve V2.2 dark earth base on dark ground colors (e.g. Level 1 #0b130f) while
+    // gracefully clamping high-luminance palette inputs (e.g. Level 2 sunset rose).
+    float rawGndLum = dot(uGroundColor, LUMA);
+    vec3 boundedGround = uGroundColor * min(1.0, 0.045 / max(rawGndLum, 1e-4));
+    vec3 groundDarkBase = mix(
+      pow(max(boundedGround, vec3(0.0)), vec3(1.0 / 2.2)) * 0.45,
+      uBgColor,
+      0.35
+    );
+
+    vec3 groundAsciiOut = uBgColor;
+    if (gCov > 0.25) {
+      groundAsciiOut = groundDarkBase;
+      if (uGroundDetail > 0.01) {
+        vec3 gTn = tonemap(gLin * (1.10 + 0.52 * uGroundDetail));
+        float gL = dot(gTn, LUMA);
+        float gMapped = clamp((gL - 0.025) / max(0.32, 0.72 - uGroundDetail * 0.14), 0.0, 1.0);
+        float gAlpha = sampleGlyph(3.0, gMapped, gCellUv, uGroundCell);
+        vec3 gInk = mix(groundDarkBase * 1.55, gTn * (1.05 + 0.28 * uGroundDetail), 0.76);
+        float detailPresence = clamp(uGroundDetail * 0.95, 0.0, 1.0);
+        groundAsciiOut = mix(groundDarkBase, gInk, gAlpha * smoothstep(0.025, 0.13, gL) * detailPresence);
       }
     }
-    col *= 0.25;
-    charAvg *= 0.25;
 
-    // 1-cell cardinal neighbour coverage for the silhouette separation border.
-    float nLeft = sampleChar(base + vec2(-uCellSize.x, 0.0)).a;
-    float nRight = sampleChar(base + vec2(uCellSize.x, 0.0)).a;
-    float nUp = sampleChar(base + vec2(0.0, uCellSize.y)).a;
-    float nDown = sampleChar(base + vec2(0.0, -uCellSize.y)).a;
-    float neighborA = max(max(nLeft, nRight), max(nUp, nDown));
+    // ------------------------------------------------------------
+    // 2. TRUE ASCII RIVER (Row 2 Waves/Wakes + Row 1 Bright Moon/Reflections) OR HYBRID
+    // ------------------------------------------------------------
+    vec4 waterBaseSample = texture2D(uWaterBaseTex, vUv);
+    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.15);
 
-    bool isChar = charAvg.a > 0.22;
+    vec3 waterVoidBg = mix(vec3(0.003, 0.008, 0.016), uBgColor, 0.35);
+    vec3 waterAsciiOut = waterVoidBg;
+    bool isWaterAsciiCell = false;
 
-    if (isChar) {
-      // Characters are drawn from their own lit pass with a crisp readability
-      // lift, then composited over a fixed dark ink backdrop. This completely
-      // prevents bright terracotta/sunset void or pink/gold ground from washing
-      // out the silhouette.
-      vec3 charRgb = charAvg.rgb * 1.35;
-      vec3 ctn = tonemap(charRgb);
-      float cL = dot(ctn, LUMA);
-      if (cL < 0.08) cL = 0.08;
+    if (uWaterMode == 1) {
+      vec2 waShifted = gl_FragCoord.xy - uWaterGridOffset;
+      vec2 waCell = floor(waShifted / uWaterCell);
+      vec2 waCellUv = fract(waShifted / uWaterCell);
+      vec2 waBase = waCell * uWaterCell + uWaterCell * 0.5 + uWaterGridOffset;
+      vec2 waOff = uWaterCell * 0.22;
 
-      float mapped = clamp((cL - 0.08) / 0.84, 0.0, 1.0);
-      float idx = floor(mapped * (uGlyphCount - 1.0) + 0.5);
-      float glyphAlpha = sampleGlyph(idx, cellUv);
+      vec4 wa0 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x, -waOff.y)));
+      vec4 wa1 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x, -waOff.y)));
+      vec4 wa2 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x,  waOff.y)));
+      vec4 wa3 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x,  waOff.y)));
 
-      vec3 chroma = ctn / max(max(ctn.r, max(ctn.g, ctn.b)), 0.001);
-      vec3 fg = mix(ctn, chroma, 0.45);
-      fg = mix(fg, vec3(1.0), smoothstep(0.78, 0.96, cL));
-      fg *= mix(0.14, 1.12, pow(mapped, 1.35));
-      fg += vec3(0.30, 0.16, 0.04) * uBurstGlow;
-      fg += vec3(0.9, 0.94, 1.0) * uParryFlash;
+      float v0 = step(0.15, wa0.a);
+      float v1 = step(0.15, wa1.a);
+      float v2 = step(0.15, wa2.a);
+      float v3 = step(0.15, wa3.a);
+      float vSum = v0 + v1 + v2 + v3;
 
-      vec3 cellBg = vec3(0.018, 0.018, 0.024);
-      gl_FragColor = vec4(mix(cellBg, fg, glyphAlpha), 1.0);
-      return;
+      if (vSum >= 1.5 && waterBaseSample.a > 0.15) {
+        isWaterAsciiCell = true;
+        vec3 waLin = (wa0.rgb * v0 + wa1.rgb * v1 + wa2.rgb * v2 + wa3.rgb * v3) / max(vSum, 1.0);
+        // Alpha channel encodes glyph row cleanly (1.0 = Row 1 cratered moon / planar reflection,
+        // 0.62 = Row 2 flowing currents & wakes), avoiding luminance-threshold flickering.
+        float maxAlpha = max(max(wa0.a, wa1.a), max(wa2.a, wa3.a));
+        bool isHighDetailWater = maxAlpha > 0.85;
+
+        vec3 waTn = tonemap(waLin * (isHighDetailWater ? 1.32 : 1.48));
+        float waL = dot(waTn, LUMA);
+        float wBP = isHighDetailWater ? max(0.035, uBlackPoint * 0.65) : 0.030;
+
+        if (waL >= wBP) {
+          float wMapped = clamp((waL - wBP) / max(0.08, 0.88 - wBP), 0.0, 1.0);
+          float wRow = isHighDetailWater ? 1.0 : 2.0;
+          float waGlyph = sampleGlyph(wRow, wMapped, waCellUv, uWaterCell);
+          vec3 chroma = waTn / max(max(waTn.r, max(waTn.g, waTn.b)), 0.001);
+          vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.25 : 0.42);
+          fg = mix(fg, vec3(0.95, 0.98, 1.0), smoothstep(0.74, 0.96, waL));
+          fg *= mix(0.32, 1.20, pow(wMapped, 1.05));
+          waterAsciiOut = mix(waterVoidBg, fg, waGlyph);
+        } else {
+          waterAsciiOut = waterVoidBg;
+        }
+      }
     }
 
-    // Environment cell, with a subtle 1-cell dark silhouette border.
-    vec3 tn = tonemap(col);
-    float L = dot(tn, LUMA);
-    vec3 cellBg = uBgColor;
-    if (neighborA > 0.45) {
-      cellBg = mix(cellBg, vec3(0.02), 0.55);
+    vec3 baseCol = (uWaterMode == 1)
+      ? (isWaterAsciiCell ? waterAsciiOut : groundAsciiOut)
+      : (waterBaseSample.a > 0.15 ? waterSmoothCol : groundAsciiOut);
+
+    // ------------------------------------------------------------
+    // 3. FINE TYPOGRAPHIC GRASS & FLOWERS (\ | / ' , o * ·)
+    // ------------------------------------------------------------
+    vec4 grassSample = texture2D(uGrassTex, vUv);
+    vec3 bg = mix(baseCol, grassSample.rgb, grassSample.a);
+
+    // ------------------------------------------------------------
+    // 4. BLACK BLOOM DARK HALO (Softly darkens ground, grass & water behind solids/chars)
+    // ------------------------------------------------------------
+    float blackHalo = texture2D(uBlackBloomTex, vUv).r;
+    float haloDarken = clamp(blackHalo * uBlackBloomStrength, 0.0, 0.94);
+    bg *= (1.0 - haloDarken);
+
+    // ------------------------------------------------------------
+    // 5. WORLD ASSETS (1x Coarse Ruins/Buildings/Trees on Row 0, Continuous World-Locked)
+    // ------------------------------------------------------------
+    vec2 wShifted = gl_FragCoord.xy - uWorldGridOffset;
+    vec2 wCell = floor(wShifted / uWorldCell);
+    vec2 wCellUv = fract(wShifted / uWorldCell);
+    vec2 wBase = wCell * uWorldCell + uWorldCell * 0.5 + uWorldGridOffset;
+    vec2 wOff = uWorldCell * 0.22;
+
+    vec4 wS0 = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x, -wOff.y)));
+    vec4 wS1 = texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x, -wOff.y)));
+    vec4 wS2 = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x,  wOff.y)));
+    vec4 wS3 = texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x,  wOff.y)));
+    vec3 wCol = (wS0.rgb + wS1.rgb + wS2.rgb + wS3.rgb) * 0.25;
+    float wAlpha = (wS0.a + wS1.a + wS2.a + wS3.a) * 0.25;
+
+    // Sample all 4 symmetric corners of the world mask (matching wS0..wS3) so diagonal
+    // building & tree edges never flicker between solid and translucent during panning.
+    float wMaskB = max(
+      texture2D(uWorldMaskTex, clampPx(wBase)).b,
+      max(
+        max(
+          texture2D(uWorldMaskTex, clampPx(wBase + vec2(-wOff.x, -wOff.y))).b,
+          texture2D(uWorldMaskTex, clampPx(wBase + vec2( wOff.x, -wOff.y))).b
+        ),
+        max(
+          texture2D(uWorldMaskTex, clampPx(wBase + vec2(-wOff.x,  wOff.y))).b,
+          texture2D(uWorldMaskTex, clampPx(wBase + vec2( wOff.x,  wOff.y))).b
+        )
+      )
+    );
+
+    // Solid world geometry has both worldMask.b and opaque alpha; translucent canopy
+    // (skipDepthPrepass) has wMask.b == 0 and partial alpha so it blends see-through.
+    bool isSolidWorld = (wMaskB > 0.2) && (wAlpha > 0.22);
+    bool isTranslucentWorld = (!isSolidWorld) && (wAlpha > 0.03);
+
+    vec3 comp = bg;
+    if (isSolidWorld || isTranslucentWorld) {
+      vec3 wTn = tonemap(wCol * 1.18);
+      float wL = dot(wTn, LUMA);
+      vec3 cellBacking = isSolidWorld ? mix(vec3(0.012, 0.015, 0.020), uBgColor, 0.55) : bg;
+      vec3 worldAsciiOut = cellBacking;
+
+      if (wL >= uBlackPoint) {
+        float mapped = clamp((wL - uBlackPoint) / max(0.05, 0.92 - uBlackPoint), 0.0, 1.0);
+        float gAlpha = sampleGlyph(0.0, mapped, wCellUv, uWorldCell);
+        vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
+        vec3 fg = mix(wTn, chroma, 0.34);
+        fg = mix(fg, vec3(0.96, 0.98, 1.0), smoothstep(0.75, 0.96, wL));
+        fg *= mix(0.24, 1.18, pow(mapped, 1.12));
+        worldAsciiOut = mix(cellBacking, fg, gAlpha);
+      }
+
+      if (isSolidWorld) {
+        comp = worldAsciiOut;
+      } else {
+        comp = mix(bg, worldAsciiOut, clamp(wAlpha * 1.45, 0.0, 0.55));
+      }
     }
 
-    // Pure uBgColor floor for pitch-black ground/bank undercuts, while letting
-    // moonlit buildings, trees, and midnight water remain clearly legible.
-    if (L < 0.08) {
-      gl_FragColor = vec4(cellBg, 1.0);
-      return;
+    // ------------------------------------------------------------
+    // 6. ENTITY-LOCKED 2x FINE CHARACTER ASCII (Row 1, Zero Oscillation!)
+    // ------------------------------------------------------------
+    vec2 cShifted = gl_FragCoord.xy - uCharGridOffset;
+    vec2 cCell = floor(cShifted / uCharCell);
+    vec2 cCellUv = fract(cShifted / uCharCell);
+    vec2 cBase = cCell * uCharCell + uCharCell * 0.5 + uCharGridOffset;
+    vec2 cOff = uCharCell * 0.22;
+
+    float cMaskPresent = max(
+      texture2D(uCharMaskTex, clampPx(cBase)).r,
+      max(
+        max(
+          texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x, -cOff.y))).r,
+          texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x, -cOff.y))).r
+        ),
+        max(
+          texture2D(uCharMaskTex, clampPx(cBase + vec2(-cOff.x,  cOff.y))).r,
+          texture2D(uCharMaskTex, clampPx(cBase + vec2( cOff.x,  cOff.y))).r
+        )
+      )
+    );
+
+    vec4 cS0 = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x, -cOff.y)));
+    vec4 cS1 = texture2D(uCharTex, clampPx(cBase + vec2( cOff.x, -cOff.y)));
+    vec4 cS2 = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x,  cOff.y)));
+    vec4 cS3 = texture2D(uCharTex, clampPx(cBase + vec2( cOff.x,  cOff.y)));
+    vec3 cSum = cS0.rgb + cS1.rgb + cS2.rgb + cS3.rgb;
+    float cAlpha = (cS0.a + cS1.a + cS2.a + cS3.a) * 0.25;
+
+    bool isSolidChar = (cMaskPresent > 0.22) && (cAlpha > 0.12);
+    bool isCharVfx = (!isSolidChar) && (cAlpha > 0.04);
+
+    if (isSolidChar) {
+      vec3 cTn = tonemap(cSum * 0.25 * 1.40);
+      float cL = dot(cTn, LUMA);
+      vec3 inkBg = vec3(0.010, 0.012, 0.016);
+      float cBP = uBlackPoint * 0.72;
+
+      if (cL >= cBP) {
+        float mapped = clamp((cL - cBP) / max(0.05, 0.88 - cBP), 0.0, 1.0);
+        float gAlpha = sampleGlyph(1.0, mapped, cCellUv, uCharCell);
+        vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
+        vec3 fg = mix(cTn, chroma, 0.28);
+        fg = mix(fg, vec3(1.0), smoothstep(0.68, 0.92, cL));
+        fg *= mix(0.28, 1.24, pow(mapped, 1.06));
+        comp = mix(inkBg, fg, gAlpha);
+      } else {
+        comp = inkBg;
+      }
+    } else if (isCharVfx) {
+      // Translucent combat rings / shockwaves / telegraphs preserve clean transparency over ground.
+      vec3 vfxTn = tonemap(cSum * 0.25 * 1.45);
+      float vfxL = dot(vfxTn, LUMA);
+      float mapped = clamp(vfxL, 0.0, 1.0);
+      float gAlpha = sampleGlyph(1.0, mapped, cCellUv, uCharCell);
+      comp = mix(comp, comp + vfxTn * 1.15, clamp(cAlpha * (0.45 + 0.55 * gAlpha), 0.0, 0.92));
     }
 
-    // Linear remap across the glyph ramp (no S-curve shadow crush).
-    float mapped = clamp((L - 0.08) / 0.84, 0.0, 1.0);
-    float idx = floor(mapped * (uGlyphCount - 1.0) + 0.5);
-    float glyphAlpha = sampleGlyph(idx, cellUv);
+    // ------------------------------------------------------------
+    // 7. ULTRA-FINE MICRO-ASCII DRIFTING FOG (Row 4: .:'-~+*)
+    // ------------------------------------------------------------
+    if (uFogMode == 2) {
+      vec4 at = texture2D(uAtmoTex, vUv);
+      float fogAtten = (1.0 - haloDarken * 0.55) * (isSolidChar ? 0.28 : 1.0);
+      comp = mix(comp, at.rgb, at.a * fogAtten);
+    } else {
+      vec2 fShifted = gl_FragCoord.xy - uFogGridOffset;
+      vec2 fCell = floor(fShifted / uFogCell);
+      vec2 fCellUv = fract(fShifted / uFogCell);
+      vec2 fBase = fCell * uFogCell + uFogCell * 0.5 + uFogGridOffset;
+      vec2 fOff = uFogCell * 0.22;
 
-    // Preserve hue on midtones (slate stone, timber, russet bark, navy water).
-    // A dark chiaroscuro curve keeps shadows deep nocturnal while lit faces,
-    // cottage windows, the moon and the player stay sharp and bright.
-    vec3 chroma = tn / max(max(tn.r, max(tn.g, tn.b)), 0.001);
-    vec3 fgColor = mix(tn, chroma, 0.45);
-    fgColor = mix(fgColor, vec3(1.0), smoothstep(0.78, 0.96, L));
-    fgColor *= mix(0.14, 1.12, pow(mapped, 1.35));
+      vec4 at = (
+        texture2D(uAtmoTex, clampPx(fBase + vec2(-fOff.x, -fOff.y))) +
+        texture2D(uAtmoTex, clampPx(fBase + vec2( fOff.x, -fOff.y))) +
+        texture2D(uAtmoTex, clampPx(fBase + vec2(-fOff.x,  fOff.y))) +
+        texture2D(uAtmoTex, clampPx(fBase + vec2( fOff.x,  fOff.y)))
+      ) * 0.25;
+      if (at.a > 0.025) {
+        float fMapped = clamp(at.a * 1.25, 0.0, 1.0);
+        float fGlyph = sampleGlyph(4.0, fMapped, fCellUv, uFogCell);
+        float fogAtten = (1.0 - haloDarken * 0.45) * (isSolidChar ? 0.22 : 1.0);
+        vec3 fogInk = at.rgb * (0.72 + 0.42 * fMapped);
+        float blendAmt = clamp(at.a * fGlyph * 1.25 * fogAtten, 0.0, 0.88);
+        comp = mix(comp, fogInk, blendAmt);
+      }
+    }
 
-    // Warm Radiant Burst pulse.
-    fgColor += vec3(0.30, 0.16, 0.04) * uBurstGlow;
+    // Combat feedback pulses: warm Radiant Burst / Flask glow + bright-white Parry flash.
+    comp += vec3(0.30, 0.16, 0.04) * uBurstGlow;
+    comp += vec3(0.90, 0.94, 1.00) * uParryFlash;
 
-    // Crisp bright-white parry flash.
-    fgColor += vec3(0.9, 0.94, 1.0) * uParryFlash;
+    gl_FragColor = vec4(comp, 1.0);
+  }
+`;
 
-    // Composite the glyph over the void colour so the empty space *between*
-    // glyphs matches the below-black-point floor.
-    vec3 outCol = mix(cellBg, fgColor, glyphAlpha);
+// Optical White Bloom bright-pass extract (4-tap box/tent downsample + soft knee).
+const WHITE_BRIGHT_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uInputTex;
+  uniform vec2 uResolution;
+  uniform float uThreshold;
+  const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+  void main() {
+    // 4-tap box downsample across the full 4x4 full-res block (each linear tap integrates a 2x2
+    // quadrant, equivalent to +/-0.5 half-res texel offsets) so small flowers, specular glints,
+    // and water highlights never pulse as they cross quarter-res pixel boundaries.
+    vec2 off = vec2(1.0) / max(uResolution, vec2(1.0));
+    vec3 c0 = texture2D(uInputTex, clamp(vUv + vec2(-off.x, -off.y), vec2(0.0), vec2(1.0))).rgb;
+    vec3 c1 = texture2D(uInputTex, clamp(vUv + vec2( off.x, -off.y), vec2(0.0), vec2(1.0))).rgb;
+    vec3 c2 = texture2D(uInputTex, clamp(vUv + vec2(-off.x,  off.y), vec2(0.0), vec2(1.0))).rgb;
+    vec3 c3 = texture2D(uInputTex, clamp(vUv + vec2( off.x,  off.y), vec2(0.0), vec2(1.0))).rgb;
+    vec3 c = (c0 + c1 + c2 + c3) * 0.25;
+
+    float luma = dot(c, LUMA);
+    float knee = smoothstep(max(0.0, uThreshold - 0.12), uThreshold + 0.18, luma);
+    gl_FragColor = vec4(c * knee, 1.0);
+  }
+`;
+
+// Final Screen Output: subtle filmic micro-smoothing + tinted optical white bloom + vignette.
+const FINAL_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uCompositeTex;
+  uniform sampler2D uWhiteBloomTex;
+  uniform vec2 uResolution;
+  uniform float uWhiteBloomStrength;
+  uniform float uGlyphSmoothing;
+  uniform vec3 uBloomTint;
+
+  void main() {
+    vec3 center = texture2D(uCompositeTex, vUv).rgb;
+    vec2 px = 0.65 / max(uResolution, vec2(1.0));
+    vec3 soft = (
+      center * 4.0
+      + texture2D(uCompositeTex, vUv + vec2( px.x,  0.0)).rgb
+      + texture2D(uCompositeTex, vUv + vec2(-px.x,  0.0)).rgb
+      + texture2D(uCompositeTex, vUv + vec2( 0.0,  px.y)).rgb
+      + texture2D(uCompositeTex, vUv + vec2( 0.0, -px.y)).rgb
+    ) / 8.0;
+    vec3 base = mix(center, soft, clamp(uGlyphSmoothing, 0.0, 1.0) * 0.42);
+    vec3 bloom = texture2D(uWhiteBloomTex, vUv).rgb;
+
+    vec3 outCol = base + bloom * uWhiteBloomStrength * uBloomTint;
+    float vig = 1.0 - smoothstep(0.56, 1.28, length((vUv - 0.5) * vec2(1.32, 1.08)));
+    outCol *= mix(0.84, 1.0, vig);
     gl_FragColor = vec4(outCol, 1.0);
   }
 `;
 
-// Extracts only high-luminance pixels (soft knee) while downsampling the
-// finished composite into the quarter-res bloom buffer.
-const BRIGHT_PASS_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-
-  uniform sampler2D uTex;
-  uniform float uThreshold;
-  uniform float uKnee;
-  uniform vec3 uBloomTint;
-
-  varying vec2 vUv;
-
-  const vec3 LUMA = vec3(0.299, 0.587, 0.114);
-
-  void main() {
-    vec3 col = texture2D(uTex, vUv).rgb;
-    float luma = dot(col, LUMA);
-    // Soft-knee bright pass keeps bright rims glowing without hard edges, then
-    // tints the bloom (near-white for Level 1, warm gold for the sunset field).
-    float w = smoothstep(uThreshold - uKnee, uThreshold + uKnee, luma);
-    gl_FragColor = vec4(col * w * uBloomTint, 1.0);
-  }
-`;
-
-// Separable 9-tap Gaussian blur, run once horizontally then once vertically.
-const BLUR_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-
-  uniform sampler2D uTex;
-  uniform vec2 uTexelSize;
-  uniform vec2 uDirection;
-
-  varying vec2 vUv;
-
-  void main() {
-    vec2 off1 = uDirection * uTexelSize;
-    vec2 off2 = off1 * 2.0;
-    vec2 off3 = off1 * 3.0;
-    vec2 off4 = off1 * 4.0;
-
-    // Unrolled 9-tap Gaussian (sigma ~1.0), symmetric about the center.
-    vec3 sum = texture2D(uTex, vUv).rgb * 0.227027;
-    sum += (texture2D(uTex, vUv + off1).rgb + texture2D(uTex, vUv - off1).rgb) * 0.1945946;
-    sum += (texture2D(uTex, vUv + off2).rgb + texture2D(uTex, vUv - off2).rgb) * 0.1216216;
-    sum += (texture2D(uTex, vUv + off3).rgb + texture2D(uTex, vUv - off3).rgb) * 0.054054;
-    sum += (texture2D(uTex, vUv + off4).rgb + texture2D(uTex, vUv - off4).rgb) * 0.016216;
-    gl_FragColor = vec4(sum, 1.0);
-  }
-`;
-
-// Recombines the crisp finished frame with the soft blurred bloom.
-const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
-  precision highp float;
-
-  uniform sampler2D uCompositeTex;
-  uniform sampler2D uBloomTex;
-  uniform float uBloomStrength;
-
-  varying vec2 vUv;
-
-  void main() {
-    vec3 base = texture2D(uCompositeTex, vUv).rgb;
-    vec3 bloom = texture2D(uBloomTex, vUv).rgb;
-    gl_FragColor = vec4(base + bloom * uBloomStrength, 1.0);
-  }
-`;
+export interface AsciiPostRenderParams {
+  renderer: THREE.WebGLRenderer;
+  worldScene: THREE.Scene;
+  worldCamera: THREE.OrthographicCamera;
+  groundObject: THREE.Object3D | null;
+  waterObject: THREE.Object3D | null;
+  characterObjects: THREE.Object3D[];
+  grassScene: THREE.Scene | null;
+  atmoScene: THREE.Scene | null;
+  weatherScene: THREE.Scene | null;
+  overlayScene: THREE.Scene | null;
+  playerPos: THREE.Vector2;
+}
 
 export class AsciiPostProcess {
-  private readonly sceneRT: THREE.WebGLRenderTarget;
-  /** Occluded-character isolation target (RGB + alpha coverage). */
+  private readonly groundRT: THREE.WebGLRenderTarget;
+  private readonly waterBaseRT: THREE.WebGLRenderTarget;
+  private readonly worldRT: THREE.WebGLRenderTarget;
+  private readonly worldMaskRT: THREE.WebGLRenderTarget;
   private readonly charRT: THREE.WebGLRenderTarget;
-  /** Finished ASCII + depth-tested grass + weather frame (pre-bloom). */
+  private readonly charMaskRT: THREE.WebGLRenderTarget;
+  private readonly grassRT: THREE.WebGLRenderTarget;
+  private readonly atmoRT: THREE.WebGLRenderTarget;
   private readonly compositeRT: THREE.WebGLRenderTarget;
-  /** Quarter-res bloom buffers (A doubles as the final blurred result). */
-  private readonly bloomRT_A: THREE.WebGLRenderTarget;
-  private readonly bloomRT_B: THREE.WebGLRenderTarget;
+  private readonly blackBloomA: THREE.WebGLRenderTarget;
+  private readonly blackBloomB: THREE.WebGLRenderTarget;
+  private readonly whiteBloomA: THREE.WebGLRenderTarget;
+  private readonly whiteBloomB: THREE.WebGLRenderTarget;
 
-  private readonly postScene = new THREE.Scene();
-  private readonly bloomScene = new THREE.Scene();
+  private readonly blackSeedScene = new THREE.Scene();
+  private readonly blurScene = new THREE.Scene();
   private readonly compositeScene = new THREE.Scene();
+  private readonly whiteBrightScene = new THREE.Scene();
+  private readonly finalScene = new THREE.Scene();
 
   private readonly postCamera: THREE.OrthographicCamera;
-  private readonly material: THREE.ShaderMaterial;
-  private readonly brightPassMaterial: THREE.ShaderMaterial;
+  private readonly fullscreenGeometry: THREE.PlaneGeometry;
+
+  private readonly blackSeedMaterial: THREE.ShaderMaterial;
   private readonly blurMaterial: THREE.ShaderMaterial;
   private readonly compositeMaterial: THREE.ShaderMaterial;
-
-  private readonly fullscreenGeometry: THREE.PlaneGeometry;
-  private readonly quad: THREE.Mesh;
-  private readonly bloomQuad: THREE.Mesh;
-  private readonly compositeQuad: THREE.Mesh;
+  private readonly whiteBrightMaterial: THREE.ShaderMaterial;
+  private readonly finalMaterial: THREE.ShaderMaterial;
 
   private readonly depthOnlyMaterial: THREE.MeshBasicMaterial;
-  private readonly originVec = new THREE.Vector3();
+  private readonly worldSolidMaskMaterial: THREE.MeshBasicMaterial;
+  private readonly charMaskMaterial: THREE.MeshBasicMaterial;
+
+  private readonly projVec = new THREE.Vector3();
   private readonly drawSize = new THREE.Vector2();
+  private readonly clearColorScratch = new THREE.Color();
   private readonly skipDepthMeshes: THREE.Object3D[] = [];
 
-  constructor(atlas: GlyphAtlas) {
-    this.sceneRT = new THREE.WebGLRenderTarget(1, 1, {
+  private config: V2RenderConfig;
+
+  constructor(atlas: GlyphAtlas, initialConfig?: Partial<V2RenderConfig>) {
+    this.config = createV2RenderConfig(initialConfig);
+
+    const linearDepth: THREE.RenderTargetOptions = {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       format: THREE.RGBAFormat,
       depthBuffer: true,
-    });
-
-    this.charRT = new THREE.WebGLRenderTarget(1, 1, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      depthBuffer: true,
-    });
-
-    this.compositeRT = new THREE.WebGLRenderTarget(1, 1, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      depthBuffer: true,
-    });
-
-    this.bloomRT_A = new THREE.WebGLRenderTarget(1, 1, {
+    };
+    const flatLinear: THREE.RenderTargetOptions = {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       format: THREE.RGBAFormat,
       depthBuffer: false,
-    });
-    this.bloomRT_B = new THREE.WebGLRenderTarget(1, 1, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      depthBuffer: false,
-    });
+    };
+
+    this.groundRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.waterBaseRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.worldRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.worldMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.charRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.charMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.grassRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.atmoRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.compositeRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.blackBloomA = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+    this.blackBloomB = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+    this.whiteBloomA = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+    this.whiteBloomB = new THREE.WebGLRenderTarget(1, 1, flatLinear);
 
     this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.fullscreenGeometry = new THREE.PlaneGeometry(2, 2);
 
-    this.material = new THREE.ShaderMaterial({
-      vertexShader: POST_VERTEX_SHADER,
-      fragmentShader: POST_FRAGMENT_SHADER,
+    this.blackSeedMaterial = new THREE.ShaderMaterial({
+      vertexShader: FULLSCREEN_VERTEX_SHADER,
+      fragmentShader: BLACK_SEED_FRAGMENT_SHADER,
       uniforms: {
-        uSceneTex: { value: this.sceneRT.texture },
+        uWorldTex: { value: this.worldRT.texture },
+        uWorldMaskTex: { value: this.worldMaskRT.texture },
         uCharTex: { value: this.charRT.texture },
-        uAtlasTex: { value: atlas.texture },
+        uCharMaskTex: { value: this.charMaskRT.texture },
         uResolution: { value: new THREE.Vector2(1, 1) },
-        uCellSize: { value: new THREE.Vector2(6, 9) },
-        uGridOffset: { value: new THREE.Vector2(0, 0) },
-        uSampleOffset: { value: new THREE.Vector2(0, 0) },
-        uAtlasGrid: { value: new THREE.Vector2(atlas.cols, atlas.rows) },
-        uGlyphCount: { value: atlas.count },
-        uBurstGlow: { value: 0 },
-        uParryFlash: { value: 0 },
-        uBgColor: { value: new THREE.Color(0, 0, 0) },
       },
       depthTest: false,
       depthWrite: false,
     });
-
-    this.quad = new THREE.Mesh(this.fullscreenGeometry, this.material);
-    this.quad.frustumCulled = false;
-    this.postScene.add(this.quad);
-
-    this.brightPassMaterial = new THREE.ShaderMaterial({
-      vertexShader: POST_UV_VERTEX_SHADER,
-      fragmentShader: BRIGHT_PASS_FRAGMENT_SHADER,
-      uniforms: {
-        uTex: { value: this.compositeRT.texture },
-        uThreshold: { value: 0.48 },
-        uKnee: { value: 0.12 },
-        uBloomTint: { value: new THREE.Color(1, 1, 1) },
-      },
-      depthTest: false,
-      depthWrite: false,
-    });
+    const blackSeedQuad = new THREE.Mesh(this.fullscreenGeometry, this.blackSeedMaterial);
+    blackSeedQuad.frustumCulled = false;
+    this.blackSeedScene.add(blackSeedQuad);
 
     this.blurMaterial = new THREE.ShaderMaterial({
-      vertexShader: POST_UV_VERTEX_SHADER,
+      vertexShader: FULLSCREEN_VERTEX_SHADER,
       fragmentShader: BLUR_FRAGMENT_SHADER,
       uniforms: {
-        uTex: { value: this.bloomRT_A.texture },
+        uInputTex: { value: this.blackBloomA.texture },
         uTexelSize: { value: new THREE.Vector2(1, 1) },
         uDirection: { value: new THREE.Vector2(1, 0) },
+        uRadius: { value: this.config.blackBloomRadius },
       },
       depthTest: false,
       depthWrite: false,
     });
+    const blurQuad = new THREE.Mesh(this.fullscreenGeometry, this.blurMaterial);
+    blurQuad.frustumCulled = false;
+    this.blurScene.add(blurQuad);
 
     this.compositeMaterial = new THREE.ShaderMaterial({
-      vertexShader: POST_UV_VERTEX_SHADER,
+      vertexShader: FULLSCREEN_VERTEX_SHADER,
       fragmentShader: COMPOSITE_FRAGMENT_SHADER,
       uniforms: {
-        uCompositeTex: { value: this.compositeRT.texture },
-        uBloomTex: { value: this.bloomRT_A.texture },
-        uBloomStrength: { value: 0.55 },
+        uGroundTex: { value: this.groundRT.texture },
+        uWaterBaseTex: { value: this.waterBaseRT.texture },
+        uGrassTex: { value: this.grassRT.texture },
+        uAtmoTex: { value: this.atmoRT.texture },
+        uWorldTex: { value: this.worldRT.texture },
+        uWorldMaskTex: { value: this.worldMaskRT.texture },
+        uCharTex: { value: this.charRT.texture },
+        uCharMaskTex: { value: this.charMaskRT.texture },
+        uBlackBloomTex: { value: this.blackBloomA.texture },
+        uAtlasTex: { value: atlas.texture },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uWorldCell: { value: new THREE.Vector2(4, 6) },
+        uGroundCell: { value: new THREE.Vector2(3, 4) },
+        uWaterCell: { value: new THREE.Vector2(2, 3) },
+        uCharCell: { value: new THREE.Vector2(2, 3) },
+        uFogCell: { value: new THREE.Vector2(2, 3) },
+        uWorldGridOffset: { value: new THREE.Vector2(0, 0) },
+        uGroundGridOffset: { value: new THREE.Vector2(0, 0) },
+        uWaterGridOffset: { value: new THREE.Vector2(0, 0) },
+        uCharGridOffset: { value: new THREE.Vector2(0, 0) },
+        uFogGridOffset: { value: new THREE.Vector2(0, 0) },
+        uAtlasGrid: { value: new THREE.Vector2(atlas.cols, atlas.rows) },
+        uBgColor: { value: new THREE.Color('#060a10') },
+        uGroundColor: { value: new THREE.Color(this.config.groundColor) },
+        uGroundDetail: { value: this.config.groundDetail },
+        uBlackPoint: { value: this.config.contrastBlackPoint },
+        uBlackBloomStrength: { value: this.config.blackBloomStrength },
+        uGlyphSmoothing: { value: this.config.glyphSmoothing },
+        uBurstGlow: { value: 0 },
+        uParryFlash: { value: 0 },
+        uWaterMode: { value: this.config.waterMode === 'true-ascii' ? 1 : 0 },
+        uFogMode: { value: this.fogModeToInt(this.config.fogMode) },
       },
       depthTest: false,
       depthWrite: false,
     });
+    const compositeQuad = new THREE.Mesh(this.fullscreenGeometry, this.compositeMaterial);
+    compositeQuad.frustumCulled = false;
+    this.compositeScene.add(compositeQuad);
 
-    this.bloomQuad = new THREE.Mesh(this.fullscreenGeometry, this.brightPassMaterial);
-    this.bloomQuad.frustumCulled = false;
-    this.bloomScene.add(this.bloomQuad);
+    this.whiteBrightMaterial = new THREE.ShaderMaterial({
+      vertexShader: FULLSCREEN_VERTEX_SHADER,
+      fragmentShader: WHITE_BRIGHT_FRAGMENT_SHADER,
+      uniforms: {
+        uInputTex: { value: this.compositeRT.texture },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uThreshold: { value: this.config.whiteBloomThreshold },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const whiteBrightQuad = new THREE.Mesh(this.fullscreenGeometry, this.whiteBrightMaterial);
+    whiteBrightQuad.frustumCulled = false;
+    this.whiteBrightScene.add(whiteBrightQuad);
 
-    this.compositeQuad = new THREE.Mesh(this.fullscreenGeometry, this.compositeMaterial);
-    this.compositeQuad.frustumCulled = false;
-    this.compositeScene.add(this.compositeQuad);
+    this.finalMaterial = new THREE.ShaderMaterial({
+      vertexShader: FULLSCREEN_VERTEX_SHADER,
+      fragmentShader: FINAL_FRAGMENT_SHADER,
+      uniforms: {
+        uCompositeTex: { value: this.compositeRT.texture },
+        uWhiteBloomTex: { value: this.whiteBloomA.texture },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uWhiteBloomStrength: { value: this.config.whiteBloomStrength },
+        uGlyphSmoothing: { value: this.config.glyphSmoothing },
+        uBloomTint: { value: new THREE.Color('#cfe2ff') },
+      },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const finalQuad = new THREE.Mesh(this.fullscreenGeometry, this.finalMaterial);
+    finalQuad.frustumCulled = false;
+    this.finalScene.add(finalQuad);
 
     this.depthOnlyMaterial = new THREE.MeshBasicMaterial({
       colorWrite: false,
       depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    this.worldSolidMaskMaterial = new THREE.MeshBasicMaterial({
+      color: 0x00ffff,
+      side: THREE.DoubleSide,
+    });
+    this.charMaskMaterial = new THREE.MeshBasicMaterial({
+      color: 0xff0000,
+      side: THREE.DoubleSide,
     });
   }
 
+  private fogModeToInt(mode: V2RenderConfig['fogMode']): number {
+    if (mode === 'micro-ascii') return 0;
+    if (mode === 'fine-ascii') return 1;
+    return 2;
+  }
+
+  public setConfig(config: V2RenderConfig, renderer?: THREE.WebGLRenderer): void {
+    this.config = { ...config };
+    const u = this.compositeMaterial.uniforms;
+    u.uGroundDetail.value = config.groundDetail;
+    u.uBlackPoint.value = config.contrastBlackPoint;
+    u.uBlackBloomStrength.value = config.blackBloomStrength;
+    u.uGlyphSmoothing.value = config.glyphSmoothing;
+    u.uWaterMode.value = config.waterMode === 'true-ascii' ? 1 : 0;
+    u.uFogMode.value = this.fogModeToInt(config.fogMode);
+
+    this.whiteBrightMaterial.uniforms.uThreshold.value = config.whiteBloomThreshold;
+    this.finalMaterial.uniforms.uWhiteBloomStrength.value = config.whiteBloomStrength;
+    this.finalMaterial.uniforms.uGlyphSmoothing.value = config.glyphSmoothing;
+
+    if (renderer) {
+      this.updateCellSizes(renderer.getPixelRatio());
+    }
+  }
+
+  private updateCellSizes(dpr: number): void {
+    const c = this.config;
+    const wX = Math.max(4, Math.round(c.worldCellSize * dpr));
+    const wY = Math.max(6, Math.round(c.worldCellSize * 1.42 * dpr));
+
+    const cX = Math.max(2, Math.round(wX / c.charDensity));
+    const cY = Math.max(3, Math.round(wY / c.charDensity));
+
+    const gX = Math.max(2, Math.round(wX / c.groundDensity));
+    const gY = Math.max(3, Math.round(wY / c.groundDensity));
+
+    const waX = Math.max(2, Math.round(wX / c.waterDensity));
+    const waY = Math.max(3, Math.round(wY / c.waterDensity));
+
+    const fogDiv = c.fogMode === 'fine-ascii' ? 2.0 : c.fogMicroScale;
+    const fX = Math.max(2, Math.round(wX / fogDiv));
+    const fY = Math.max(3, Math.round(wY / fogDiv));
+
+    const u = this.compositeMaterial.uniforms;
+    (u.uWorldCell.value as THREE.Vector2).set(wX, wY);
+    (u.uCharCell.value as THREE.Vector2).set(cX, cY);
+    (u.uGroundCell.value as THREE.Vector2).set(gX, gY);
+    (u.uWaterCell.value as THREE.Vector2).set(waX, waY);
+    (u.uFogCell.value as THREE.Vector2).set(fX, fY);
+  }
+
   public setSize(renderer: THREE.WebGLRenderer): void {
-    const size = new THREE.Vector2();
-    renderer.getDrawingBufferSize(size);
-    const width = size.x;
-    const height = size.y;
+    renderer.getDrawingBufferSize(this.drawSize);
+    const width = this.drawSize.x;
+    const height = this.drawSize.y;
     if (width <= 0 || height <= 0) return;
-    this.sceneRT.setSize(width, height);
+
+    this.groundRT.setSize(width, height);
+    this.waterBaseRT.setSize(width, height);
+    this.worldRT.setSize(width, height);
+    this.worldMaskRT.setSize(width, height);
     this.charRT.setSize(width, height);
+    this.charMaskRT.setSize(width, height);
+    this.grassRT.setSize(width, height);
+    this.atmoRT.setSize(width, height);
     this.compositeRT.setSize(width, height);
 
     const bloomWidth = Math.max(1, Math.floor(width / 4));
     const bloomHeight = Math.max(1, Math.floor(height / 4));
-    this.bloomRT_A.setSize(bloomWidth, bloomHeight);
-    this.bloomRT_B.setSize(bloomWidth, bloomHeight);
+    this.blackBloomA.setSize(bloomWidth, bloomHeight);
+    this.blackBloomB.setSize(bloomWidth, bloomHeight);
+    this.whiteBloomA.setSize(bloomWidth, bloomHeight);
+    this.whiteBloomB.setSize(bloomWidth, bloomHeight);
+
     (this.blurMaterial.uniforms.uTexelSize.value as THREE.Vector2).set(
       1 / bloomWidth,
       1 / bloomHeight,
     );
+    (this.blackSeedMaterial.uniforms.uResolution.value as THREE.Vector2).set(width, height);
+    (this.whiteBrightMaterial.uniforms.uResolution.value as THREE.Vector2).set(width, height);
+    (this.compositeMaterial.uniforms.uResolution.value as THREE.Vector2).set(width, height);
+    (this.finalMaterial.uniforms.uResolution.value as THREE.Vector2).set(width, height);
 
-    (this.material.uniforms.uResolution.value as THREE.Vector2).set(width, height);
-    // Strict integer physical pixels: fractional cell sizes cause nearest-neighbor
-    // glyph stroke strobing when the camera starts/stops moving.
-    const dpr = renderer.getPixelRatio();
-    const cellX = Math.max(5, Math.round(6 * dpr));
-    const cellY = Math.max(8, Math.round(9 * dpr));
-    (this.material.uniforms.uCellSize.value as THREE.Vector2).set(cellX, cellY);
+    this.updateCellSizes(renderer.getPixelRatio());
   }
 
   public setBurstGlow(amount: number): void {
-    this.material.uniforms.uBurstGlow.value = amount;
+    this.compositeMaterial.uniforms.uBurstGlow.value = amount;
   }
 
   public setParryFlash(amount: number): void {
-    this.material.uniforms.uParryFlash.value = amount;
+    this.compositeMaterial.uniforms.uParryFlash.value = amount;
   }
 
-  /** Void colour shown below the black point and between glyphs. */
+  /** Void colour shown below the black point and between glyphs (Settings Color Wheel). */
   public setBgColor(color: THREE.Color): void {
-    (this.material.uniforms.uBgColor.value as THREE.Color).copy(color);
+    (this.compositeMaterial.uniforms.uBgColor.value as THREE.Color).copy(color);
   }
 
-  /** Tint applied to the quarter-res bloom pass. */
+  /** Ground tint used for micro-ASCII ground void floor (Settings Color Wheel). */
+  public setGroundColor(color: THREE.Color): void {
+    (this.compositeMaterial.uniforms.uGroundColor.value as THREE.Color).copy(color);
+  }
+
+  /** Tint applied to the quarter-res optical white bloom pass (Settings Color Wheel). */
   public setBloomTint(color: THREE.Color): void {
-    (this.brightPassMaterial.uniforms.uBloomTint.value as THREE.Color).copy(color);
+    (this.finalMaterial.uniforms.uBloomTint.value as THREE.Color).copy(color);
   }
 
-  private updateGridOffset(
+  /**
+   * Continuous floating-point world/entity grid lock (zero discrete Math.floor snaps).
+   * World, ground, water and fog lock to projected world origin; characters lock to
+   * the player's projected torso so glyphs never settle-snap when stopping.
+   */
+  private updateGridLockOffsets(
     renderer: THREE.WebGLRenderer,
     worldCamera: THREE.OrthographicCamera,
+    playerPos: THREE.Vector2,
   ): void {
+    const u = this.compositeMaterial.uniforms;
+    if (this.config.gridLockMode !== 'entity-world') {
+      (u.uWorldGridOffset.value as THREE.Vector2).set(0, 0);
+      (u.uGroundGridOffset.value as THREE.Vector2).set(0, 0);
+      (u.uWaterGridOffset.value as THREE.Vector2).set(0, 0);
+      (u.uCharGridOffset.value as THREE.Vector2).set(0, 0);
+      (u.uFogGridOffset.value as THREE.Vector2).set(0, 0);
+      return;
+    }
+
     renderer.getDrawingBufferSize(this.drawSize);
     const width = this.drawSize.x;
     const height = this.drawSize.y;
     if (width <= 0 || height <= 0) return;
 
     worldCamera.updateMatrixWorld(true);
-    this.originVec.set(0, 0, 0).project(worldCamera);
 
-    const cellSize = this.material.uniforms.uCellSize.value as THREE.Vector2;
-    const px = (this.originVec.x * 0.5 + 0.5) * width;
-    const py = (this.originVec.y * 0.5 + 0.5) * height;
-    const ox = ((px % cellSize.x) + cellSize.x) % cellSize.x;
-    const oy = ((py % cellSize.y) + cellSize.y) % cellSize.y;
-    // Crisp integer grid anchor keeps glyph strokes free of sub-pixel aliasing,
-    // while a separate continuous anchor drives the world sampling so the grid
-    // never jumps a full pixel (which caused a one-frame flash on start/stop).
-    (this.material.uniforms.uGridOffset.value as THREE.Vector2).set(
-      Math.floor(ox),
-      Math.floor(oy),
-    );
-    (this.material.uniforms.uSampleOffset.value as THREE.Vector2).set(ox, oy);
+    const contMod = (px: number, cell: number): number => ((px % cell) + cell) % cell;
+
+    // 1. World / Ground / Water / Fog anchored continuously to world origin (0, 0, 0).
+    this.projVec.set(0, 0, 0).project(worldCamera);
+    const wPx = (this.projVec.x * 0.5 + 0.5) * width;
+    const wPy = (this.projVec.y * 0.5 + 0.5) * height;
+
+    const wc = u.uWorldCell.value as THREE.Vector2;
+    const gc = u.uGroundCell.value as THREE.Vector2;
+    const wac = u.uWaterCell.value as THREE.Vector2;
+    const fc = u.uFogCell.value as THREE.Vector2;
+
+    (u.uWorldGridOffset.value as THREE.Vector2).set(contMod(wPx, wc.x), contMod(wPy, wc.y));
+    (u.uGroundGridOffset.value as THREE.Vector2).set(contMod(wPx, gc.x), contMod(wPy, gc.y));
+    (u.uWaterGridOffset.value as THREE.Vector2).set(contMod(wPx, wac.x), contMod(wPy, wac.y));
+    (u.uFogGridOffset.value as THREE.Vector2).set(contMod(wPx, fc.x), contMod(wPy, fc.y));
+
+    // 2. Character 2x ASCII grid anchored continuously to the player's projected torso.
+    this.projVec.set(playerPos.x, 0.9, -playerPos.y).project(worldCamera);
+    const cPx = (this.projVec.x * 0.5 + 0.5) * width;
+    const cPy = (this.projVec.y * 0.5 + 0.5) * height;
+    const cc = u.uCharCell.value as THREE.Vector2;
+    (u.uCharGridOffset.value as THREE.Vector2).set(contMod(cPx, cc.x), contMod(cPy, cc.y));
   }
 
-  /** Gather currently-visible meshes flagged to skip the depth-only prepass. */
+  /** Gather currently-visible meshes flagged to skip depth prepass / solid mask. */
   private collectSkipDepthPrepass(worldScene: THREE.Scene): void {
     this.skipDepthMeshes.length = 0;
     worldScene.traverse((obj) => {
@@ -455,147 +866,23 @@ export class AsciiPostProcess {
     });
   }
 
-  public render(
-    renderer: THREE.WebGLRenderer,
-    worldScene: THREE.Scene,
-    worldCamera: THREE.OrthographicCamera,
-    grassScene: THREE.Scene | null,
-    weatherScene: THREE.Scene | null,
-    overlayScene: THREE.Scene | null,
-    waterObject: THREE.Object3D | null,
-    characterObjects: THREE.Object3D[],
-  ): void {
-    const prevTarget = renderer.getRenderTarget();
-
-    this.updateGridOffset(renderer, worldCamera);
-
-    renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = true;
-
-    // 1a. Environment -> sceneRT (characters hidden so the void/ground never
-    //     bleeds into them; they are re-composited from their own charRT pass).
-    for (const o of characterObjects) o.visible = false;
-    renderer.setRenderTarget(this.sceneRT);
-    renderer.clear(true, true, true);
-    renderer.render(worldScene, worldCamera);
-    for (const o of characterObjects) o.visible = true;
-
-    // 1b. Occluded characters -> charRT (RGB + alpha coverage, world-depth exact).
-    this.renderCharacters(renderer, worldScene, worldCamera, waterObject, characterObjects);
-
-    // 2. ASCII glyph pass -> compositeRT.
-    renderer.setRenderTarget(this.compositeRT);
-    renderer.clear(true, true, true);
-    renderer.render(this.postScene, this.postCamera);
-
-    // 3. Depth-only prepass into compositeRT's depth so grass/weather occlude
-    //    correctly against world geometry. Meshes flagged `skipDepthPrepass`
-    //    (the ghostly see-through tree branches) are hidden for this pass so
-    //    their depth never occludes the wheat/duel beneath the canopy.
-    const prevOverride = worldScene.overrideMaterial;
-    const prevWaterVisible = waterObject ? waterObject.visible : true;
-    const prevBackground = worldScene.background;
-
-    this.collectSkipDepthPrepass(worldScene);
-    for (const skip of this.skipDepthMeshes) skip.visible = false;
-
-    renderer.clearDepth();
-    if (waterObject) waterObject.visible = false;
-    worldScene.background = null;
-    worldScene.overrideMaterial = this.depthOnlyMaterial;
-    renderer.render(worldScene, worldCamera);
-    worldScene.overrideMaterial = prevOverride;
-    worldScene.background = prevBackground;
-    if (waterObject) waterObject.visible = prevWaterVisible;
-
-    for (const skip of this.skipDepthMeshes) skip.visible = true;
-    this.skipDepthMeshes.length = 0;
-
-    // 4. Depth-tested grass, weather and the editor overlay -> compositeRT.
-    if (grassScene) renderer.render(grassScene, worldCamera);
-    if (weatherScene) renderer.render(weatherScene, worldCamera);
-    if (overlayScene) renderer.render(overlayScene, worldCamera);
-
-    // 5. Bloom: bright-pass downsample (compositeRT -> bloomRT_A).
-    this.bloomQuad.material = this.brightPassMaterial;
-    renderer.setRenderTarget(this.bloomRT_A);
-    renderer.clear(true, false, false);
-    renderer.render(this.bloomScene, this.postCamera);
-
-    // 6. Horizontal blur (bloomRT_A -> bloomRT_B).
-    this.bloomQuad.material = this.blurMaterial;
-    this.blurMaterial.uniforms.uTex.value = this.bloomRT_A.texture;
-    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(1, 0);
-    renderer.setRenderTarget(this.bloomRT_B);
-    renderer.clear(true, false, false);
-    renderer.render(this.bloomScene, this.postCamera);
-
-    // 7. Vertical blur (bloomRT_B -> bloomRT_A).
-    this.blurMaterial.uniforms.uTex.value = this.bloomRT_B.texture;
-    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(0, 1);
-    renderer.setRenderTarget(this.bloomRT_A);
-    renderer.clear(true, false, false);
-    renderer.render(this.bloomScene, this.postCamera);
-
-    // 8. Final composite (compositeRT + bloomRT_A * 0.55) -> screen.
-    renderer.setRenderTarget(null);
-    renderer.clear(true, true, true);
-    renderer.render(this.compositeScene, this.postCamera);
-
-    if (prevTarget !== null) renderer.setRenderTarget(prevTarget);
+  /** True when `obj` is one of the given roots or a descendant of one. */
+  private isInRootSet(obj: THREE.Object3D, roots: Set<THREE.Object3D>): boolean {
+    let p: THREE.Object3D | null = obj;
+    while (p) {
+      if (roots.has(p)) return true;
+      p = p.parent;
+    }
+    return false;
   }
 
-  /**
-   * Isolate visible, unoccluded character pixels into `charRT`. First the opaque
-   * world blockers are rendered depth-only (skipping the see-through canopy), so
-   * the character pass is correctly occluded behind cottages and the great tree
-   * trunk; then only the character meshes + active scene lights are rendered with
-   * depth test/write so their lit RGB lands with alpha = 1.0.
-   */
-  private renderCharacters(
-    renderer: THREE.WebGLRenderer,
-    worldScene: THREE.Scene,
-    worldCamera: THREE.OrthographicCamera,
-    waterObject: THREE.Object3D | null,
-    characterObjects: THREE.Object3D[],
-  ): void {
-    const prevColor = new THREE.Color();
-    renderer.getClearColor(prevColor);
-    const prevAlpha = renderer.getClearAlpha();
-    const prevOverride = worldScene.overrideMaterial;
-    const prevBackground = worldScene.background;
-
-    renderer.setRenderTarget(this.charRT);
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, true);
-
-    // Hide characters, water and the translucent canopy for the depth prepass.
-    for (const o of characterObjects) o.visible = false;
-    const prevWater = waterObject ? waterObject.visible : true;
-    if (waterObject) waterObject.visible = false;
-    worldScene.background = null;
-
-    this.collectSkipDepthPrepass(worldScene);
-    for (const skip of this.skipDepthMeshes) skip.visible = false;
-
-    // Opaque world blockers -> depth only (charRT's Z-buffer = exact occlusion).
-    worldScene.overrideMaterial = this.depthOnlyMaterial;
-    renderer.render(worldScene, worldCamera);
-    worldScene.overrideMaterial = prevOverride;
-
-    for (const skip of this.skipDepthMeshes) skip.visible = true;
-    this.skipDepthMeshes.length = 0;
-
-    // Restore characters so they render their lit colour into charRT.
-    for (const o of characterObjects) o.visible = true;
-
-    // Keep only character meshes + lights visible, then render their lit colour.
-    const charSet = new Set(characterObjects);
+  /** Hide all visible renderables in `worldScene` except lights and `keepRoots`. */
+  private hideExcept(worldScene: THREE.Scene, keepRoots: Set<THREE.Object3D>): THREE.Object3D[] {
     const hidden: THREE.Object3D[] = [];
     worldScene.traverse((obj) => {
       if (obj === worldScene) return;
       if ((obj as THREE.Light).isLight) return;
-      if (this.isCharacterOrDescendant(obj, charSet)) return;
+      if (this.isInRootSet(obj, keepRoots)) return;
       const renderable = obj as THREE.Object3D & {
         isMesh?: boolean;
         isLine?: boolean;
@@ -607,38 +894,307 @@ export class AsciiPostProcess {
         hidden.push(obj);
       }
     });
-
-    renderer.render(worldScene, worldCamera);
-
-    for (const h of hidden) h.visible = true;
-    worldScene.background = prevBackground;
-    if (waterObject) waterObject.visible = prevWater;
-    for (const o of characterObjects) o.visible = true;
-
-    renderer.setClearColor(prevColor, prevAlpha);
+    return hidden;
   }
 
-  /** True when `obj` is a character root or a descendant of one. */
-  private isCharacterOrDescendant(obj: THREE.Object3D, charSet: Set<THREE.Object3D>): boolean {
-    let p: THREE.Object3D | null = obj;
-    while (p) {
-      if (charSet.has(p)) return true;
-      p = p.parent;
+  /** Hide transparent meshes inside `roots` during opaque silhouette mask passes. */
+  private hideTransparentInRoots(roots: THREE.Object3D[]): THREE.Object3D[] {
+    const hidden: THREE.Object3D[] = [];
+    for (const root of roots) {
+      root.traverse((obj) => {
+        if (!obj.visible) return;
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mat = mesh.material;
+        const isTransparent = Array.isArray(mat)
+          ? mat.every((m) => m.transparent && m.opacity < 0.85)
+          : mat.transparent && mat.opacity < 0.85;
+        if (isTransparent) {
+          obj.visible = false;
+          hidden.push(obj);
+        }
+      });
     }
-    return false;
+    return hidden;
+  }
+
+  public render(params: AsciiPostRenderParams): void {
+    const {
+      renderer,
+      worldScene,
+      worldCamera,
+      groundObject,
+      waterObject,
+      characterObjects,
+      grassScene,
+      atmoScene,
+      weatherScene,
+      overlayScene,
+      playerPos,
+    } = params;
+
+    const prevTarget = renderer.getRenderTarget();
+    renderer.getClearColor(this.clearColorScratch);
+    const prevAlpha = renderer.getClearAlpha();
+    const prevOverride = worldScene.overrideMaterial;
+    const prevBackground = worldScene.background;
+
+    const prevGroundVisible = groundObject ? groundObject.visible : false;
+    const prevWaterVisible = waterObject ? waterObject.visible : false;
+    const prevCharVisible = characterObjects.map((o) => o.visible);
+
+    worldCamera.updateMatrixWorld(true);
+    this.updateGridLockOffsets(renderer, worldCamera, playerPos);
+
+    worldScene.background = null;
+    renderer.shadowMap.autoUpdate = false;
+
+    // ------------------------------------------------------------------
+    // 1. WORLD SOLIDS (+ translucent canopy) -> worldRT
+    //    Updates directional shadow map once per frame.
+    // ------------------------------------------------------------------
+    if (groundObject) groundObject.visible = false;
+    if (waterObject) waterObject.visible = false;
+    for (const o of characterObjects) o.visible = false;
+
+    renderer.shadowMap.needsUpdate = true;
+    renderer.setRenderTarget(this.worldRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    renderer.render(worldScene, worldCamera);
+    renderer.shadowMap.needsUpdate = false;
+
+    // ------------------------------------------------------------------
+    // 2. WORLD SOLID MASK -> worldMaskRT (skipping see-through canopy)
+    // ------------------------------------------------------------------
+    this.collectSkipDepthPrepass(worldScene);
+    for (const skip of this.skipDepthMeshes) skip.visible = false;
+
+    worldScene.overrideMaterial = this.worldSolidMaskMaterial;
+    renderer.setRenderTarget(this.worldMaskRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    renderer.render(worldScene, worldCamera);
+    worldScene.overrideMaterial = prevOverride;
+
+    for (const skip of this.skipDepthMeshes) skip.visible = true;
+
+    // ------------------------------------------------------------------
+    // 3A. MICRO-ASCII GROUND -> groundRT (receives exact texel-snapped PCF shadows!)
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.groundRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    if (groundObject && prevGroundVisible) {
+      groundObject.visible = true;
+      const groundKeep = new Set<THREE.Object3D>([groundObject]);
+      const hiddenForGround = this.hideExcept(worldScene, groundKeep);
+      renderer.render(worldScene, worldCamera);
+      for (const h of hiddenForGround) h.visible = true;
+      groundObject.visible = false;
+    }
+
+    // ------------------------------------------------------------------
+    // 3B. WATER SURFACE -> waterBaseRT
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.waterBaseRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    if (waterObject && prevWaterVisible) {
+      waterObject.visible = true;
+      const waterKeep = new Set<THREE.Object3D>([waterObject]);
+      const hiddenForWater = this.hideExcept(worldScene, waterKeep);
+      renderer.render(worldScene, worldCamera);
+      for (const h of hiddenForWater) h.visible = true;
+      waterObject.visible = false;
+    }
+
+    // ------------------------------------------------------------------
+    // 4. DEPTH-OCCLUDED 2x-FINE CHARACTERS -> charRT & charMaskRT
+    //    Opaque world blockers write depth only (preserving skipDepthPrepass).
+    // ------------------------------------------------------------------
+    const charSet = new Set<THREE.Object3D>(characterObjects);
+
+    // 4a. Lit character RGB + alpha into charRT.
+    renderer.setRenderTarget(this.charRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+
+    for (const skip of this.skipDepthMeshes) skip.visible = false;
+    worldScene.overrideMaterial = this.depthOnlyMaterial;
+    renderer.render(worldScene, worldCamera);
+    worldScene.overrideMaterial = prevOverride;
+    for (const skip of this.skipDepthMeshes) skip.visible = true;
+
+    for (let i = 0; i < characterObjects.length; i++) {
+      characterObjects[i].visible = prevCharVisible[i];
+    }
+    const hiddenForChar = this.hideExcept(worldScene, charSet);
+    renderer.render(worldScene, worldCamera);
+    for (const h of hiddenForChar) h.visible = true;
+
+    // 4b. Solid character silhouette mask into charMaskRT.
+    for (const o of characterObjects) o.visible = false;
+    renderer.setRenderTarget(this.charMaskRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+
+    for (const skip of this.skipDepthMeshes) skip.visible = false;
+    worldScene.overrideMaterial = this.depthOnlyMaterial;
+    renderer.render(worldScene, worldCamera);
+    worldScene.overrideMaterial = prevOverride;
+    for (const skip of this.skipDepthMeshes) skip.visible = true;
+
+    for (let i = 0; i < characterObjects.length; i++) {
+      characterObjects[i].visible = prevCharVisible[i];
+    }
+    const hiddenForCharMask = this.hideExcept(worldScene, charSet);
+    const hiddenTransChar = this.hideTransparentInRoots(characterObjects);
+    worldScene.overrideMaterial = this.charMaskMaterial;
+    renderer.render(worldScene, worldCamera);
+    worldScene.overrideMaterial = prevOverride;
+    for (const h of hiddenTransChar) h.visible = true;
+    for (const h of hiddenForCharMask) h.visible = true;
+
+    // ------------------------------------------------------------------
+    // 5. QUARTER-RES GAUSSIAN BLACK BLOOM DARK HALO (blackBloomA/B)
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.blackBloomA);
+    renderer.setClearColor(0x000000, 1);
+    renderer.clear(true, false, false);
+    renderer.render(this.blackSeedScene, this.postCamera);
+
+    this.blurMaterial.uniforms.uRadius.value = this.config.blackBloomRadius;
+    this.blurMaterial.uniforms.uInputTex.value = this.blackBloomA.texture;
+    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(1, 0);
+    renderer.setRenderTarget(this.blackBloomB);
+    renderer.clear(true, false, false);
+    renderer.render(this.blurScene, this.postCamera);
+
+    this.blurMaterial.uniforms.uInputTex.value = this.blackBloomB.texture;
+    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(0, 1);
+    renderer.setRenderTarget(this.blackBloomA);
+    renderer.clear(true, false, false);
+    renderer.render(this.blurScene, this.postCamera);
+
+    // ------------------------------------------------------------------
+    // 6. TYPOGRAPHIC GRASS & FLOWERS -> grassRT (depth-tested against world & chars)
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.grassRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    if (grassScene) {
+      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      worldScene.overrideMaterial = this.depthOnlyMaterial;
+      renderer.render(worldScene, worldCamera);
+      worldScene.overrideMaterial = prevOverride;
+      for (const skip of this.skipDepthMeshes) skip.visible = true;
+      renderer.render(grassScene, worldCamera);
+    }
+
+    // ------------------------------------------------------------------
+    // 7. MICRO-ASCII DRIFTING FOG -> atmoRT (depth-tested against world solids)
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.atmoRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, true);
+    if (atmoScene) {
+      for (const o of characterObjects) o.visible = false;
+      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      worldScene.overrideMaterial = this.depthOnlyMaterial;
+      renderer.render(worldScene, worldCamera);
+      worldScene.overrideMaterial = prevOverride;
+      for (const skip of this.skipDepthMeshes) skip.visible = true;
+      for (let i = 0; i < characterObjects.length; i++) {
+        characterObjects[i].visible = prevCharVisible[i];
+      }
+      renderer.render(atmoScene, worldCamera);
+    }
+
+    // ------------------------------------------------------------------
+    // 8. MULTI-TIER V2.2 COMPOSITE -> compositeRT
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.compositeRT);
+    renderer.setClearColor(0x000000, 1);
+    renderer.clear(true, true, true);
+    renderer.render(this.compositeScene, this.postCamera);
+
+    // 8B. Weather particles (Level 1 rain/spores, Level 2 sunset petals) + Editor overlay
+    //     depth-tested against opaque world blockers (skipping see-through canopy).
+    if (weatherScene || overlayScene) {
+      renderer.clearDepth();
+      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      worldScene.overrideMaterial = this.depthOnlyMaterial;
+      renderer.render(worldScene, worldCamera);
+      worldScene.overrideMaterial = prevOverride;
+      for (const skip of this.skipDepthMeshes) skip.visible = true;
+
+      if (weatherScene) renderer.render(weatherScene, worldCamera);
+      if (overlayScene) renderer.render(overlayScene, worldCamera);
+    }
+
+    // Restore scene visibility & state cleanly before bloom passes.
+    this.skipDepthMeshes.length = 0;
+    if (groundObject) groundObject.visible = prevGroundVisible;
+    if (waterObject) waterObject.visible = prevWaterVisible;
+    for (let i = 0; i < characterObjects.length; i++) {
+      characterObjects[i].visible = prevCharVisible[i];
+    }
+    worldScene.overrideMaterial = prevOverride;
+    worldScene.background = prevBackground;
+
+    // ------------------------------------------------------------------
+    // 9. QUARTER-RES OPTICAL WHITE BLOOM (whiteBloomA/B) -> FINAL SCREEN OUTPUT
+    // ------------------------------------------------------------------
+    renderer.setRenderTarget(this.whiteBloomA);
+    renderer.setClearColor(0x000000, 1);
+    renderer.clear(true, false, false);
+    renderer.render(this.whiteBrightScene, this.postCamera);
+
+    this.blurMaterial.uniforms.uRadius.value = 1.65;
+    this.blurMaterial.uniforms.uInputTex.value = this.whiteBloomA.texture;
+    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(1, 0);
+    renderer.setRenderTarget(this.whiteBloomB);
+    renderer.clear(true, false, false);
+    renderer.render(this.blurScene, this.postCamera);
+
+    this.blurMaterial.uniforms.uInputTex.value = this.whiteBloomB.texture;
+    (this.blurMaterial.uniforms.uDirection.value as THREE.Vector2).set(0, 1);
+    renderer.setRenderTarget(this.whiteBloomA);
+    renderer.clear(true, false, false);
+    renderer.render(this.blurScene, this.postCamera);
+
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(this.clearColorScratch, prevAlpha);
+    renderer.clear(true, true, true);
+    renderer.render(this.finalScene, this.postCamera);
+
+    if (prevTarget !== null) renderer.setRenderTarget(prevTarget);
   }
 
   public dispose(): void {
-    this.sceneRT.dispose();
+    this.groundRT.dispose();
+    this.waterBaseRT.dispose();
+    this.worldRT.dispose();
+    this.worldMaskRT.dispose();
     this.charRT.dispose();
+    this.charMaskRT.dispose();
+    this.grassRT.dispose();
+    this.atmoRT.dispose();
     this.compositeRT.dispose();
-    this.bloomRT_A.dispose();
-    this.bloomRT_B.dispose();
-    this.material.dispose();
-    this.brightPassMaterial.dispose();
+    this.blackBloomA.dispose();
+    this.blackBloomB.dispose();
+    this.whiteBloomA.dispose();
+    this.whiteBloomB.dispose();
+
+    this.blackSeedMaterial.dispose();
     this.blurMaterial.dispose();
     this.compositeMaterial.dispose();
+    this.whiteBrightMaterial.dispose();
+    this.finalMaterial.dispose();
     this.fullscreenGeometry.dispose();
     this.depthOnlyMaterial.dispose();
+    this.worldSolidMaskMaterial.dispose();
+    this.charMaskMaterial.dispose();
   }
 }

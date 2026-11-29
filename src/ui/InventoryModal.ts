@@ -1,6 +1,7 @@
 import type { InventorySystem } from '../core/InventorySystem';
 import type { ProgressionSystem, QuestStage } from '../core/ProgressionSystem';
 import type { PaletteChannel, PaletteConfig } from '../core/LevelTheme';
+import type { FogMode, V2RenderConfig, WaterMode } from '../rendering/V2RenderConfig';
 import { getItem } from '../data/items';
 import type { EquippableItem } from '../data/items';
 import type { CustomPngAsset, CustomPngKind, CustomPngStyle } from '../data/levelTypes';
@@ -52,13 +53,16 @@ export interface CameraLeanControls {
   setCameraLeanEnabled: (enabled: boolean) => void;
 }
 
-/** Level selection + palette hooks wired by the Engine. */
+/** Level selection + palette + Renderer V2.2 lookdev hooks wired by the Engine. */
 export interface SettingsControls {
   getActiveLevelId: () => string;
   loadLevel: (id: string) => void;
   getPalette: () => PaletteConfig;
   setPaletteChannel: (channel: PaletteChannel, hex: string) => void;
   resetPalette: () => void;
+  getRenderConfig: () => V2RenderConfig;
+  setRenderConfig: (patch: Partial<V2RenderConfig>) => void;
+  resetRenderConfig: () => void;
 }
 
 /** Playtest stat tuning values (persisted by the Engine). */
@@ -280,6 +284,13 @@ export class InventoryModal {
         return;
       }
 
+      const resetV2 = target.closest('[data-reset-v2]') as HTMLElement | null;
+      if (resetV2) {
+        this.settings.resetRenderConfig();
+        this.render();
+        return;
+      }
+
       const copy = target.closest('[data-copy-palette]') as HTMLElement | null;
       if (copy) {
         this.copyPalette(copy as HTMLElement);
@@ -455,6 +466,7 @@ export class InventoryModal {
     const state = enabled ? 'ON' : 'OFF';
     const activeLevel = this.settings.getActiveLevelId();
     const tuning = this.services.getTuning();
+    const v2 = this.settings.getRenderConfig();
 
     const customLevels = this.services
       .getCustomLevels()
@@ -475,6 +487,18 @@ export class InventoryModal {
       this.renderStatSlider('staminaRegen', 'Stamina Regen', tuning.staminaRegen, 5, 120, 5, ' ST/s'),
     ].join('');
 
+    const v2Sliders = [
+      this.renderV2Slider('worldCellSize', 'World Cell Size', v2.worldCellSize, 4, 14, 1, `${Math.round(v2.worldCellSize)}px`),
+      this.renderV2Slider('charDensity', 'Char Density', v2.charDensity, 1, 3, 0.25, `${v2.charDensity.toFixed(2)}x`),
+      this.renderV2Slider('groundDetail', 'Ground Detail', v2.groundDetail, 0, 2.5, 0.05, v2.groundDetail.toFixed(2)),
+      this.renderV2Slider('grassPacking', 'Grass Packing', v2.grassPacking, 0.5, 2.5, 0.05, `${v2.grassPacking.toFixed(2)}x`),
+      this.renderV2Slider('glyphSmoothing', 'Glyph Smoothing', v2.glyphSmoothing, 0, 1, 0.05, v2.glyphSmoothing.toFixed(2)),
+      this.renderV2Slider('blackBloomStrength', 'Black Bloom', v2.blackBloomStrength, 0, 2.5, 0.02, v2.blackBloomStrength.toFixed(2)),
+      this.renderV2Slider('whiteBloomStrength', 'White Bloom', v2.whiteBloomStrength, 0, 2.5, 0.02, v2.whiteBloomStrength.toFixed(2)),
+      this.renderV2Slider('fogOpacity', 'Fog Opacity', v2.fogOpacity, 0, 1, 0.02, v2.fogOpacity.toFixed(2)),
+      this.renderV2Slider('waterDensity', 'Water Density', v2.waterDensity, 1.0, 3.0, 0.25, `${v2.waterDensity.toFixed(2)}x`),
+    ].join('');
+
     return `
       <div class="inventory-modal__settings">
         <div class="inventory-modal__slot-label">SETTINGS</div>
@@ -491,6 +515,31 @@ export class InventoryModal {
           <span class="inventory-modal__toggle-label">Camera Lean (A/D)</span>
           <span class="inventory-modal__toggle-state ${enabled ? 'is-on' : 'is-off'}">${state}</span>
         </button>
+
+        <div class="inventory-modal__slot-label">RENDERER V2.2</div>
+        <div class="inventory-modal__v2-panel">
+          <div class="inventory-modal__v2-selects">
+            <div class="inventory-modal__field-row">
+              <span class="inventory-modal__field-label">Fog Mode</span>
+              <select data-v2-select="fogMode">
+                <option value="micro-ascii" ${v2.fogMode === 'micro-ascii' ? 'selected' : ''}>Micro-ASCII</option>
+                <option value="fine-ascii" ${v2.fogMode === 'fine-ascii' ? 'selected' : ''}>Fine ASCII</option>
+                <option value="smooth" ${v2.fogMode === 'smooth' ? 'selected' : ''}>Smooth Mist</option>
+              </select>
+            </div>
+            <div class="inventory-modal__field-row">
+              <span class="inventory-modal__field-label">Water Style</span>
+              <select data-v2-select="waterMode">
+                <option value="true-ascii" ${v2.waterMode === 'true-ascii' ? 'selected' : ''}>True ASCII</option>
+                <option value="hybrid" ${v2.waterMode === 'hybrid' ? 'selected' : ''}>Hybrid</option>
+              </select>
+            </div>
+          </div>
+          <div class="inventory-modal__v2-grid">
+            ${v2Sliders}
+          </div>
+          <button class="inventory-modal__action" data-reset-v2 type="button">Reset V2 Defaults</button>
+        </div>
 
         <div class="inventory-modal__slot-label">PLAYTEST TUNING</div>
         <div class="inventory-modal__stat-sliders">
@@ -519,6 +568,27 @@ export class InventoryModal {
         </div>
 
         <button class="inventory-modal__action" data-return-to-title type="button">[ Return to Title Screen ]</button>
+      </div>
+    `;
+  }
+
+  /** Render one Renderer V2.2 lookdev slider row with live formatted readout. */
+  private renderV2Slider(
+    key: keyof V2RenderConfig,
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    formatted: string,
+  ): string {
+    return `
+      <div class="inventory-modal__stat-slider">
+        <div class="inventory-modal__stat-slider-head">
+          <span class="inventory-modal__stat-slider-label">${label}</span>
+          <span class="inventory-modal__stat-slider-value" data-v2-readout="${key}">${formatted}</span>
+        </div>
+        <input type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-v2-slider="${key}" />
       </div>
     `;
   }
@@ -851,6 +921,40 @@ export class InventoryModal {
         }
       });
     }
+
+    // Renderer V2.2 lookdev sliders + mode selectors: update shaders & post-process live.
+    const v2Inputs = this.bodyEl.querySelectorAll<HTMLInputElement>('input[data-v2-slider]');
+    for (const input of Array.from(v2Inputs)) {
+      input.addEventListener('input', () => {
+        const value = parseFloat(input.value);
+        const key = input.dataset.v2Slider as keyof V2RenderConfig;
+        this.settings.setRenderConfig({ [key]: value } as Partial<V2RenderConfig>);
+        const readout = this.bodyEl.querySelector(`[data-v2-readout="${key}"]`) as HTMLElement | null;
+        if (readout) {
+          readout.textContent = this.formatV2SliderValue(key, value);
+        }
+      });
+    }
+
+    const v2Selects = this.bodyEl.querySelectorAll<HTMLSelectElement>('select[data-v2-select]');
+    for (const select of Array.from(v2Selects)) {
+      select.addEventListener('change', () => {
+        const key = select.dataset.v2Select;
+        if (key === 'fogMode') {
+          this.settings.setRenderConfig({ fogMode: select.value as FogMode });
+        } else if (key === 'waterMode') {
+          this.settings.setRenderConfig({ waterMode: select.value as WaterMode });
+        }
+      });
+    }
+  }
+
+  private formatV2SliderValue(key: keyof V2RenderConfig, value: number): string {
+    if (key === 'worldCellSize') return `${Math.round(value)}px`;
+    if (key === 'charDensity' || key === 'grassPacking' || key === 'waterDensity') {
+      return `${value.toFixed(2)}x`;
+    }
+    return value.toFixed(2);
   }
 
   private drawWheel(canvas: HTMLCanvasElement): void {

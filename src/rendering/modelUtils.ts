@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { untrackV2Materials } from './ProceduralNormals';
 
 /**
  * Dispose every geometry and material in a model subtree. Models built by the
@@ -6,6 +7,7 @@ import * as THREE from 'three';
  * freshly built instances here when tearing them down.
  */
 export function disposeModelTree(object: THREE.Object3D): void {
+  untrackV2Materials(object);
   object.traverse((node) => {
     if (node instanceof THREE.Mesh) {
       node.geometry.dispose();

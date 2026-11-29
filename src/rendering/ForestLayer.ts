@@ -3,6 +3,7 @@ import type { FrameContext, IRenderLayer } from '../core/types';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import { createTreePineModel, createTreeOakModel, createTreeWiltedModel } from './Nature';
 import { disposeModelTree, setCastShadow } from './modelUtils';
+import { applyV2SurfacePatch } from './ProceduralNormals';
 
 export type TreeKind = 'pine' | 'oak' | 'wilted';
 
@@ -170,20 +171,30 @@ const TREE_FACTORIES: Record<TreeKind, () => THREE.Group> = {
  * ASCII gradients instead of black cutouts, and stop canopies from receiving
  * shadows so they cast crisp ground shadows without self-shadowing black.
  */
-function liftTreeMaterials(tree: THREE.Group): void {
+function liftTreeMaterials(tree: THREE.Group, kind: TreeKind): void {
   tree.traverse((node) => {
     if (!(node instanceof THREE.Mesh)) return;
     const mat = node.material;
+    const geo = node.geometry;
+    const isCanopy =
+      kind !== 'wilted' &&
+      (geo instanceof THREE.ConeGeometry || geo instanceof THREE.DodecahedronGeometry) &&
+      node.position.y > 1.0;
+
     if (mat instanceof THREE.MeshStandardMaterial && !node.userData.isEmissive) {
       mat.color.offsetHSL(0, 0, 0.14);
       mat.emissive = mat.color.clone().multiplyScalar(0.05);
+      // Apply gnarled bark normal map + outer-edge darkening + sky-bounce fill,
+      // plus silver-moonlight contour shading on pine/oak canopies.
+      applyV2SurfacePatch(mat, {
+        normalKind: 'bark',
+        normalScale: isCanopy ? 0.95 : 1.95,
+        isCharacter: false,
+        isTreeCanopy: isCanopy,
+      });
     }
 
-    const geo = node.geometry;
-    const canopy =
-      (geo instanceof THREE.ConeGeometry || geo instanceof THREE.DodecahedronGeometry) &&
-      node.position.y > 1.0;
-    if (canopy) node.receiveShadow = false;
+    if (isCanopy) node.receiveShadow = false;
   });
 }
 
@@ -231,7 +242,7 @@ export class ForestLayer implements IRenderLayer {
       const scale = p.scale ?? 1.0;
       tree.scale.setScalar(scale);
       setCastShadow(tree, true);
-      liftTreeMaterials(tree);
+      liftTreeMaterials(tree, p.kind);
       this.object3D.add(tree);
       this.trees.push(tree);
 

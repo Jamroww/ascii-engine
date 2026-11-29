@@ -1138,6 +1138,35 @@ body,
 }
 
 /* ---------------------------------------------------------------------------
+   Settings: Renderer V2.2 lookdev panel (compact 2-column grid).
+--------------------------------------------------------------------------- */
+.inventory-modal__v2-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 2px solid;
+  border-top-color: #0e0e0e;
+  border-left-color: #0e0e0e;
+  border-bottom-color: #3a3a3a;
+  border-right-color: #3a3a3a;
+  background: rgba(8, 8, 10, 0.9);
+}
+.inventory-modal__v2-selects {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.inventory-modal__v2-selects .inventory-modal__field-label {
+  flex: 0 0 auto;
+}
+.inventory-modal__v2-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+
+/* ---------------------------------------------------------------------------
    Assets & Levels tab.
 --------------------------------------------------------------------------- */
 .inventory-modal__assets {

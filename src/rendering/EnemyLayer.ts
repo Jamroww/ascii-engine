@@ -5,6 +5,7 @@ import type { Enemy, EnemyManager } from '../core/EnemyManager';
 import { ENEMY_MODEL_FACTORIES, type EnemyAssetId } from './Enemies';
 import type { RoninRig } from './Lvl2';
 import { disposeModelTree, setCastShadow } from './modelUtils';
+import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 
 const HIT_FLASH_DURATION = 0.12;
 const CLASH_SPARK_DURATION = 0.22;
@@ -415,16 +416,34 @@ export class EnemyLayer implements IRenderLayer {
     setCastShadow(model, true);
     this.object3D.add(model);
 
+    const normalKind: ProceduralNormalKind =
+      assetId === 'blight_sentinel' || assetId === 'castle_warden' ? 'bark' : 'armor';
+    const normalScale = normalKind === 'bark' ? 1.55 : 1.05;
+
     const materials: EnemyMaterialRef[] = [];
     model.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
       const mat = node.material;
       if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhongMaterial) {
+        const isBlade = node.userData.isBlade === true;
+        const isEmissive =
+          node.userData.isEmissive === true ||
+          ((mat.emissive.r > 0.01 || mat.emissive.g > 0.01 || mat.emissive.b > 0.01) &&
+            mat.emissiveIntensity > 0.5);
+
+        if (!isEmissive) {
+          applyV2SurfacePatch(mat, {
+            normalKind: isBlade ? null : normalKind,
+            normalScale,
+            isCharacter: true,
+          });
+        }
+
         materials.push({
           mat,
           baseEmissive: mat.emissive.clone(),
           baseIntensity: mat.emissiveIntensity,
-          isBlade: node.userData.isBlade === true,
+          isBlade,
         });
       }
     });

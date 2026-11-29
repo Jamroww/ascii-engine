@@ -5,7 +5,8 @@ import { GroundLayer } from '../rendering/GroundLayer';
 import { GrassLayer } from '../rendering/GrassLayer';
 import type { GrassDarkSpot, GrassExclusion } from '../rendering/GrassLayer';
 import { WaterLayer } from '../rendering/WaterLayer';
-import type { WaterLight } from '../rendering/WaterLayer';
+import type { WaterLight, WaterRock } from '../rendering/WaterLayer';
+import type { V2RenderConfig } from '../rendering/V2RenderConfig';
 import { WeatherLayer } from '../rendering/WeatherLayer';
 import { ForestLayer, generateRiversideForest } from '../rendering/ForestLayer';
 import type { TreePlacement } from '../rendering/ForestLayer';
@@ -263,6 +264,18 @@ export class LevelManager {
     this.ground?.setGroundColor(color);
   }
 
+  /** Live-update directional & ambient light tints across ground, foliage & fog. */
+  public setLightingColors(overall: THREE.Color, ambient: THREE.Color): void {
+    this.ground?.setLightingColors(overall, ambient);
+    this.grass?.setLightingColors(overall, ambient);
+    this.weather?.setLightingColors(overall, ambient);
+  }
+
+  /** Keep ground finite-difference normal relief aligned with the key light. */
+  public setKeyLightDir(dir: THREE.Vector3): void {
+    this.ground?.setKeyLightDir(dir);
+  }
+
   /** Live-update the water base tint from the palette Water channel. */
   public setWaterColor(hex: string): void {
     this.water?.setWaterColor(hex);
@@ -271,6 +284,19 @@ export class LevelManager {
   /** Live-update the structural albedo tint from the palette Structure channel. */
   public setStructureColor(hex: string): void {
     this.worldModels?.setStructureTint(hex);
+  }
+
+  /** Push live V2.2 lookdev config into ground, foliage, fog, and water layers. */
+  public setRenderConfig(config: Readonly<V2RenderConfig>): void {
+    this.ground?.setConfig(config);
+    this.grass?.setConfig(config);
+    this.weather?.setConfig(config);
+    this.water?.setConfig(config);
+  }
+
+  /** Spawn an expanding creek/harbor splash wave (e.g. dashing in water). */
+  public triggerWaterSplash(x: number, y: number, dirX: number, dirY: number): void {
+    this.water?.triggerSplash(x, y, dirX, dirY);
   }
 
   /** Character roots owned by this level (NPC models for ASCII isolation). */
@@ -352,8 +378,9 @@ export class LevelManager {
       this.rebuildForest();
       this.rebuildBuilding();
     }
-    // Keep water reflections and grass shadow footprints in sync with the move.
+    // Keep water reflections, river obstacle flow and grass shadow footprints in sync.
     this.water?.setLights(this.collectWaterLights());
+    this.water?.setRocks(this.collectWaterRocks());
     this.grass?.setDarkSpots(this.collectGrassDarkSpots());
     this.grass?.setBuildingExclusions(this.collectBuildingExclusions());
     this.rebuildColliders();
@@ -374,10 +401,11 @@ export class LevelManager {
       this.engine.waterObject = null;
       return;
     }
-    this.water = new WaterLayer(this.terrain, this.terrain.worldSize);
+    this.water = new WaterLayer(this.terrain, this.terrain.worldSize, this.engine.renderConfig);
     this.engine.addLayer(this.water);
     this.engine.waterObject = this.water.object3D;
     this.water.setLights(this.collectWaterLights());
+    this.water.setRocks(this.collectWaterRocks());
   }
 
   private rebuildWeather(): void {
@@ -386,7 +414,18 @@ export class LevelManager {
       this.weather.dispose();
       this.weather = null;
     }
-    this.weather = new WeatherLayer(this.engine.atlas, this.theme.weatherMode);
+    this.weather = new WeatherLayer(
+      this.engine.atlas,
+      this.theme.weatherMode,
+      760,
+      170,
+      85,
+      this.engine.renderConfig,
+    );
+    this.weather.setLightingColors(
+      hexToColor(this.theme.palette.sunColor),
+      hexToColor(this.theme.palette.skyFillColor),
+    );
     this.engine.addWeatherLayer(this.weather);
   }
 
@@ -401,21 +440,33 @@ export class LevelManager {
     }
 
     const palette = this.theme.palette;
-    this.ground = new GroundLayer(this.terrain, this.terrain.worldSize);
+    const sunColor = hexToColor(palette.sunColor);
+    const skyFillColor = hexToColor(palette.skyFillColor);
+
+    this.ground = new GroundLayer(this.terrain, this.terrain.worldSize, this.engine.renderConfig);
     this.ground.setBaseTint(
       new THREE.Color(this.theme.groundTint.r, this.theme.groundTint.g, this.theme.groundTint.b),
     );
     this.ground.setGroundColor(hexToColor(palette.groundColor));
+    this.ground.setLightingColors(sunColor, skyFillColor);
+    this.ground.setKeyLightDir(
+      new THREE.Vector3(this.theme.sunPosition.x, this.theme.sunPosition.y, this.theme.sunPosition.z),
+    );
+
     this.grass = new GrassLayer(this.terrain, {
       foliageBase: hexToColor(palette.foliageBase),
       foliageTip: hexToColor(palette.foliageTip),
+      overallLightColor: sunColor,
+      ambientTintColor: skyFillColor,
       heightScale: this.theme.foliageHeightScale,
       swayAmp: this.theme.foliageSwayAmp,
       clearingCenter: { x: 0, y: 0 },
       clearingRadius: this.theme.clearingRadius,
       warmWildflowers: this.theme.id === 'act2_wheatfield',
+      config: this.engine.renderConfig,
     });
     this.engine.addLayer(this.ground);
+    this.engine.groundObject = this.ground.object3D;
     this.engine.addGrassLayer(this.grass);
     this.grass.setDarkSpots(this.collectGrassDarkSpots());
     this.grass.setBuildingExclusions(this.collectBuildingExclusions());
@@ -430,6 +481,41 @@ export class LevelManager {
       }
     }
     return lights;
+  }
+
+  /** River boulders, shoreline rocks, and water-adjacent props for 2D potential-flow deflection. */
+  private collectWaterRocks(): WaterRock[] {
+    const rocks: WaterRock[] = [];
+    for (const e of this.data.entities) {
+      if (e.kind === 'enemy' || e.kind === 'npc') continue;
+      if (e.kind === 'boulder') {
+        const radius =
+          e.radius ??
+          (AssetRegistry.isModelAsset(e.assetId)
+            ? AssetRegistry.getModelRadius(e.assetId)
+            : AssetRegistry.getBoulderAsset(e.assetId).radius);
+        rocks.push({ x: e.x, y: e.y, radius: Math.max(0.55, radius), height: radius * 0.9 });
+        continue;
+      }
+
+      if (!AssetRegistry.isModelAsset(e.assetId)) continue;
+      const colliders = AssetRegistry.getModelColliders(e.assetId);
+      if (colliders && colliders.length > 0) {
+        for (const c of colliders) {
+          const cx = e.x + c.offsetX;
+          const cy = e.y + c.offsetY;
+          if (this.terrain.getRiverSDF(cx, cy) < 2.2) {
+            rocks.push({ x: cx, y: cy, radius: Math.max(0.5, c.radius * 0.85), height: c.radius });
+          }
+        }
+      } else {
+        const radius = e.radius ?? AssetRegistry.getModelRadius(e.assetId);
+        if (radius > 0.25 && this.terrain.getRiverSDF(e.x, e.y) < 2.2) {
+          rocks.push({ x: e.x, y: e.y, radius: Math.max(0.5, radius * 0.85), height: radius });
+        }
+      }
+    }
+    return rocks;
   }
 
   /** Shadow footprints (trees, buildings, props) that darken the grass. */

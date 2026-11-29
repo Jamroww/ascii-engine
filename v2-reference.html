@@ -1,0 +1,4333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Engine V2.2 — Lookdev Diorama Sandbox</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+
+  <style>
+    :root {
+      --bg-void: #030608;
+      --bg-panel: rgba(9, 12, 17, 0.92);
+      --bg-card: rgba(14, 19, 27, 0.88);
+      --bg-input: #0b1017;
+      --bg-hover: rgba(25, 34, 48, 0.94);
+      --border: #202a38;
+      --border-hi: #36455a;
+      --text: #e3ecf7;
+      --muted: #8493a8;
+      --dim: #546277;
+      --accent: #9ec8ff;
+      --accent-warm: #f0b565;
+      --accent-soft: rgba(158, 200, 255, 0.14);
+      --accent-border: rgba(158, 200, 255, 0.56);
+      --font: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-void);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 11.5px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    /* Fullscreen WebGL Viewport */
+    #viewport {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #020506;
+      touch-action: none;
+    }
+
+    #lookdev-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+
+    /* Crisp Crosshair */
+    #cursor-crosshair {
+      position: fixed;
+      pointer-events: none;
+      z-index: 15;
+      width: 16px;
+      height: 16px;
+      transform: translate(-50%, -50%);
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+    #cursor-crosshair::before,
+    #cursor-crosshair::after {
+      content: '';
+      position: absolute;
+      background: rgba(232, 245, 255, 0.88);
+      box-shadow: 0 0 6px rgba(158, 200, 255, 0.8);
+    }
+    #cursor-crosshair::before {
+      left: 7px;
+      top: 1px;
+      width: 2px;
+      height: 14px;
+    }
+    #cursor-crosshair::after {
+      top: 7px;
+      left: 1px;
+      height: 2px;
+      width: 14px;
+    }
+
+    /* Compact Top-Left Technical Mini HUD */
+    .mini-hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: calc(100vw - 365px);
+    }
+
+    .hud-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      background: rgba(8, 11, 16, 0.86);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border-hi);
+      border-radius: 5px;
+      padding: 6px 9px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.58);
+    }
+
+    .hud-brand {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+    }
+
+    .hud-sep {
+      width: 1px;
+      height: 13px;
+      background: var(--border-hi);
+    }
+
+    .hud-badge {
+      background: #0d131d;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 2px 6px;
+      font-size: 10px;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent-warm);
+    }
+
+    .hud-telemetry {
+      font-size: 10px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hud-controls-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      background: rgba(8, 11, 16, 0.82);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 8px;
+    }
+
+    .hud-hint {
+      font-size: 10px;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+    .hud-hint b {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Buttons & Inputs */
+    .btn {
+      appearance: none;
+      background: #111722;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-family: var(--font);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-hi);
+    }
+
+    .btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    .btn-warm {
+      background: rgba(240, 181, 101, 0.13);
+      border-color: rgba(240, 181, 101, 0.55);
+      color: var(--accent-warm);
+    }
+    .btn-warm:hover {
+      background: rgba(240, 181, 101, 0.24);
+      border-color: var(--accent-warm);
+    }
+
+    .btn-sm {
+      padding: 3px 7px;
+      font-size: 10px;
+    }
+
+    select.select-input {
+      background: var(--bg-input);
+      color: var(--text);
+      border: 1px solid var(--border-hi);
+      border-radius: 4px;
+      padding: 4px 7px;
+      font-family: var(--font);
+      font-size: 10.5px;
+      outline: none;
+      cursor: pointer;
+    }
+    select.select-input:focus {
+      border-color: var(--accent);
+    }
+
+    /* Right-Hand Collapsible Lookdev Inspector */
+    .inspector {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      bottom: 12px;
+      width: 332px;
+      max-width: calc(100vw - 24px);
+      background: var(--bg-panel);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-hi);
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      z-index: 30;
+      box-shadow: 0 14px 42px rgba(0, 0, 0, 0.76);
+      transition: transform 0.22s ease, opacity 0.22s ease;
+    }
+
+    .inspector.collapsed {
+      transform: translateX(calc(100% + 22px));
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .inspector-reopen {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      z-index: 28;
+      display: none;
+      padding: 6px 10px;
+    }
+    .inspector-reopen.visible {
+      display: inline-flex;
+    }
+
+    .inspector-header {
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+      background: rgba(5, 8, 12, 0.8);
+      border-radius: 6px 6px 0 0;
+    }
+
+    .inspector-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .inspector-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      color: var(--accent);
+    }
+
+    .inspector-sub {
+      font-size: 9.5px;
+      color: var(--muted);
+    }
+
+    .inspector-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .inspector-scroll::-webkit-scrollbar {
+      width: 5px;
+    }
+    .inspector-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .inspector-scroll::-webkit-scrollbar-thumb {
+      background: var(--border-hi);
+      border-radius: 3px;
+    }
+
+    /* Collapsible Technical Groups */
+    details.panel-group {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+    }
+
+    details.panel-group > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 7px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      background: rgba(11, 15, 22, 0.72);
+      border-bottom: 1px solid transparent;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+    details.panel-group > summary::-webkit-details-marker {
+      display: none;
+    }
+    details.panel-group > summary:hover {
+      color: var(--text);
+      background: rgba(18, 24, 34, 0.88);
+    }
+    details.panel-group[open] > summary {
+      color: var(--accent);
+      border-bottom-color: rgba(32, 42, 56, 0.85);
+    }
+
+    .group-chevron {
+      font-size: 9px;
+      color: var(--dim);
+      transition: transform 0.15s ease;
+    }
+    details.panel-group[open] .group-chevron {
+      transform: rotate(90deg);
+      color: var(--accent);
+    }
+
+    .group-body {
+      padding: 8px 9px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .field-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .field-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .field-val {
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      font-weight: 500;
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      background: #18212f;
+      border: 1px solid #283549;
+      border-radius: 3px;
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      background: var(--accent);
+      border: 1px solid #080b10;
+      cursor: pointer;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      background: var(--accent);
+      border: 1px solid #080b10;
+      cursor: pointer;
+    }
+
+    .color-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 7px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .color-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .hex-val {
+      color: var(--text);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+
+    input[type="color"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 24px;
+      height: 18px;
+      border: 1px solid var(--border-hi);
+      border-radius: 3px;
+      background: transparent;
+      cursor: pointer;
+      padding: 0;
+    }
+    input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+    input[type="color"]::-webkit-color-swatch { border: none; border-radius: 2px; }
+
+    .inspector-footer {
+      padding: 9px 10px;
+      border-top: 1px solid var(--border);
+      background: rgba(5, 8, 12, 0.88);
+      border-radius: 0 0 6px 6px;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%) translateY(12px);
+      background: rgba(10, 15, 22, 0.95);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      padding: 6px 13px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      letter-spacing: 0.04em;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 50;
+      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.7);
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* Bottom-Left Subtle Control Hint */
+    .bottom-hint {
+      position: fixed;
+      bottom: 12px;
+      left: 12px;
+      z-index: 20;
+      background: rgba(8, 11, 16, 0.78);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 5px 9px;
+      font-size: 10px;
+      color: var(--muted);
+      letter-spacing: 0.03em;
+      pointer-events: none;
+    }
+    .bottom-hint b {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Mobile Touch Controls */
+    .touch-pad {
+      display: none;
+      position: fixed;
+      bottom: 14px;
+      left: 14px;
+      z-index: 22;
+      grid-template-columns: repeat(3, 38px);
+      grid-template-rows: repeat(3, 38px);
+      gap: 4px;
+    }
+    .touch-btn {
+      background: rgba(10, 15, 22, 0.8);
+      border: 1px solid var(--border-hi);
+      border-radius: 5px;
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+    }
+    .touch-btn:active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    @media (max-width: 820px) {
+      .mini-hud {
+        max-width: calc(100vw - 24px);
+      }
+      .inspector {
+        width: 296px;
+      }
+      .touch-pad {
+        display: grid;
+      }
+      .bottom-hint {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <canvas id="lookdev-canvas"></canvas>
+  </div>
+
+  <div id="cursor-crosshair"></div>
+  <div class="toast" id="toast">Copied!</div>
+
+  <!-- Compact Top-Left Mini HUD -->
+  <div class="mini-hud">
+    <div class="hud-strip">
+      <span class="hud-brand">ENGINE V2.2 // LOOKDEV DIORAMA</span>
+      <span class="hud-sep"></span>
+      <span class="hud-badge" id="fps-badge">60 FPS</span>
+      <span class="hud-telemetry" id="grid-telemetry">W:4 C:2 G:2 F:2</span>
+      <span class="hud-sep"></span>
+      <span class="hud-telemetry" id="wade-telemetry">Moonlit Meadow</span>
+    </div>
+
+    <div class="hud-controls-row">
+      <button class="btn btn-sm active" id="btn-patrol">Auto-Patrol: ON</button>
+      <select class="select-input" id="debug-view-select" title="Debug Pass Inspector">
+        <option value="0">Final Composite</option>
+        <option value="2">Ground ASCII</option>
+        <option value="1">World ASCII</option>
+        <option value="3">Character ASCII (2x)</option>
+        <option value="4">Micro-ASCII Fog</option>
+        <option value="5">Black Bloom Halo</option>
+        <option value="6">Optical White Bloom</option>
+        <option value="7">Water Wake &amp; Flow</option>
+        <option value="8">Raw 3D</option>
+      </select>
+      <span class="hud-sep"></span>
+      <button class="btn btn-sm active" data-preset="moonlit_ruins">Moonlit Ruins</button>
+      <button class="btn btn-sm" data-preset="golden_sunset">Golden Sunset</button>
+      <button class="btn btn-sm" data-preset="violet_twilight">Violet Twilight</button>
+    </div>
+  </div>
+
+  <!-- Bottom-Left Subtle Control Hint -->
+  <div class="bottom-hint">
+    <b>WASD</b> Move &middot; <b>Scroll</b> Zoom &middot; <b>RMB</b> Orbit &middot; <b>Space</b> Splash
+  </div>
+
+  <!-- Mobile Touch Controls -->
+  <div class="touch-pad" id="touch-pad">
+    <div></div>
+    <button class="touch-btn" data-key="w">&#9650;</button>
+    <button class="touch-btn" data-key="space">⚡</button>
+    <button class="touch-btn" data-key="a">&#9664;</button>
+    <button class="touch-btn" data-key="s">&#9660;</button>
+    <button class="touch-btn" data-key="d">&#9654;</button>
+  </div>
+
+  <!-- Reopen Sidebar Button -->
+  <button class="btn btn-warm inspector-reopen" id="btn-reopen">&#9664; Lookdev V2.2</button>
+
+  <!-- Right-Hand Collapsible Lookdev Panel -->
+  <aside class="inspector" id="inspector">
+    <div class="inspector-header">
+      <div class="inspector-title-wrap">
+        <span class="inspector-title">V2.2 LOOKDEV STUDIO</span>
+        <span class="inspector-sub">Multi-Tier ASCII &middot; Live Palette</span>
+      </div>
+      <button class="btn btn-sm" id="btn-collapse" title="Collapse Panel">&#9654;</button>
+    </div>
+
+    <div class="inspector-scroll">
+      <!-- 1. Colors & Lighting -->
+      <details class="panel-group" open>
+        <summary>
+          <span>Colors &amp; Lighting</span>
+          <span class="group-chevron">&#9654;</span>
+        </summary>
+        <div class="group-body" id="group-colors"></div>
+      </details>
+
+      <!-- 2. ASCII Grids & Ground Detail -->
+      <details class="panel-group" open>
+        <summary>
+          <span>ASCII Grids &amp; Ground Detail</span>
+          <span class="group-chevron">&#9654;</span>
+        </summary>
+        <div class="group-body" id="group-grid-ground"></div>
+      </details>
+
+      <!-- 3. Grass & Foliage -->
+      <details class="panel-group" open>
+        <summary>
+          <span>Grass &amp; Foliage</span>
+          <span class="group-chevron">&#9654;</span>
+        </summary>
+        <div class="group-body" id="group-grass"></div>
+      </details>
+
+      <!-- 4. Lighting & Normals -->
+      <details class="panel-group">
+        <summary>
+          <span>Lighting &amp; Normals</span>
+          <span class="group-chevron">&#9654;</span>
+        </summary>
+        <div class="group-body" id="group-lighting"></div>
+      </details>
+
+      <!-- 5. Bloom, Fog & River -->
+      <details class="panel-group">
+        <summary>
+          <span>Bloom, Fog &amp; River</span>
+          <span class="group-chevron">&#9654;</span>
+        </summary>
+        <div class="group-body" id="group-bloom-water"></div>
+      </details>
+    </div>
+
+    <div class="inspector-footer">
+      <button class="btn btn-warm" id="btn-copy-json">Copy V2.2 Config JSON</button>
+      <button class="btn" id="btn-reset">Reset Defaults</button>
+    </div>
+  </aside>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    /* =========================================================================
+     * 1. LOCKED V2.2 "MOONLIT RUINS" DEFAULT CONFIG & ATMOSPHERE PRESETS
+     * ========================================================================= */
+    const MOONLIT_RUINS_DEFAULT = {
+      label: 'MOONLIT RUINS',
+      worldCellSize: 4,
+      charDensity: 2,
+      groundDensity: 1.5,
+      groundDetail: 1.5,
+      grassFineness: 1.45,
+      grassPacking: 2.4,
+      fogMode: 'micro-ascii',
+      fogMicroScale: 2,
+      gridLockMode: 'entity-world',
+      glyphSmoothing: 0.55,
+      contrastBlackPoint: 0.09,
+      blackBloomStrength: 0.86,
+      blackBloomRadius: 1.35,
+      whiteBloomStrength: 0.96,
+      whiteBloomThreshold: 0.22,
+      keyLightAngle: 156,
+      keyLightIntensity: 3.25,
+      playerAuraRadius: 2,
+      playerAuraIntensity: 2.05,
+      localShadowLift: 0.14,
+      normalBumpStrength: 1.9,
+      outerEdgeDarkening: 2,
+      silverTreeContour: 0.35,
+      groundColor: '#0b130f',
+      grassBaseColor: '#0c2b18',
+      grassTipColor: '#2d7546',
+      flowerColor: '#e8f4ff',
+      flowerAccentColor: '#d96432',
+      overallLightColor: '#d4deed',
+      ambientTintColor: '#243b55',
+      windSpeed: 0.15,
+      fogOpacity: 0.7,
+      waterFlowSpeed: 0.1,
+      wakeStrength: 0.2,
+      waterMode: 'true-ascii',
+      waterDensity: 1.5,
+    };
+
+    const LOOKDEV_PRESETS = {
+      moonlit_ruins: { ...MOONLIT_RUINS_DEFAULT },
+      golden_sunset: {
+        ...MOONLIT_RUINS_DEFAULT,
+        label: 'GOLDEN SUNSET',
+        keyLightAngle: 235,
+        keyLightIntensity: 4.1,
+        groundColor: '#24120b',
+        grassBaseColor: '#5c3410',
+        grassTipColor: '#e8b948',
+        flowerColor: '#fff1c7',
+        flowerAccentColor: '#ff4e2b',
+        overallLightColor: '#ffbd68',
+        ambientTintColor: '#5c2824',
+        whiteBloomStrength: 1.85,
+        whiteBloomThreshold: 0.64,
+        fogOpacity: 0.52,
+        windSpeed: 1.05,
+        silverTreeContour: 1.05,
+      },
+      violet_twilight: {
+        ...MOONLIT_RUINS_DEFAULT,
+        label: 'VIOLET TWILIGHT',
+        keyLightAngle: 162,
+        keyLightIntensity: 3.65,
+        groundColor: '#0d0919',
+        grassBaseColor: '#1b163b',
+        grassTipColor: '#534599',
+        flowerColor: '#e8d9ff',
+        flowerAccentColor: '#ff66aa',
+        overallLightColor: '#cca6ff',
+        ambientTintColor: '#2b1b52',
+        whiteBloomStrength: 1.9,
+        whiteBloomThreshold: 0.66,
+        fogOpacity: 0.64,
+        silverTreeContour: 0.95,
+      },
+    };
+
+    /* =========================================================================
+     * 2. DIORAMA TOPOLOGY — DIAGONAL CREEK, 8 ROCKS & RUIN COLLIDERS (~24x24)
+     * ========================================================================= */
+    const INV_SQRT2 = 0.70710678;
+
+    function riverSDF(x, z) {
+      const u = (x + z) * INV_SQRT2;
+      const v = (z - x) * INV_SQRT2;
+      const center = 1.55 * Math.sin(v * 0.24) + 3.05;
+      const halfW = 3.1 + 0.36 * Math.sin(v * 0.36 + 0.6);
+      return Math.abs(u - center) - halfW;
+    }
+
+    function riverPoint(v, du) {
+      const center = 1.55 * Math.sin(v * 0.24) + 3.05;
+      const u = center + du;
+      return {
+        x: (u - v) * INV_SQRT2,
+        z: (u + v) * INV_SQRT2,
+      };
+    }
+
+    function trailFactor(x, z) {
+      const d = Math.abs(z - (-0.85 + Math.sin(x * 0.26) * 1.4));
+      return Math.max(0, 1.0 - Math.max(0, (d - 0.85) / 1.35));
+    }
+
+    // 8 varied small & large normal-mapped creek rocks guaranteed inside the river channel
+    const RIVER_ROCKS = [
+      { ...riverPoint(-8.0,  0.65), r: 0.90, h: 0.82 },
+      { ...riverPoint(-5.4, -1.15), r: 0.46, h: 0.38 },
+      { ...riverPoint(-3.1,  1.20), r: 0.68, h: 0.58 },
+      { ...riverPoint(-0.8, -0.25), r: 1.04, h: 0.94 },
+      { ...riverPoint( 1.7,  1.25), r: 0.50, h: 0.42 },
+      { ...riverPoint( 3.9, -1.05), r: 0.76, h: 0.66 },
+      { ...riverPoint( 6.3,  0.25), r: 1.08, h: 0.98 },
+      { ...riverPoint( 8.8, -0.75), r: 0.54, h: 0.46 },
+    ];
+
+    // Solid ruin pillars, broken archway columns, ruin blocks & northern bank ancient tree
+    const WORLD_CASTERS = [
+      { x: -5.2, z: -3.8, r: 1.02, h: 5.8, kind: 'pillar_left' },
+      { x: -1.4, z: -5.2, r: 0.98, h: 5.4, kind: 'pillar_right' },
+      { x:  2.2, z: -6.4, r: 1.12, h: 6.8, kind: 'ancient_tree' },
+      { x: -5.0, z:  2.1, r: 0.92, h: 2.0, kind: 'ruin_block' },
+      { x: -0.9, z:  1.4, r: 0.80, h: 1.7, kind: 'ruin_block' },
+      { x: -7.4, z: -0.4, r: 0.95, h: 2.6, kind: 'ruin_wall' },
+    ];
+
+    /* =========================================================================
+     * 3. MULTI-ROW ASCII ATLASES & MIPMAPPED PROCEDURAL NORMAL MAPS
+     * ========================================================================= */
+    // 5 specialized rows inside one crisp LinearFilter monospace texture:
+    // Row 0: World ruins / boulders (coarse 1x)
+    // Row 1: Glossy dark-steel knight, cratered moon & mirrored reflection (fine 2x)
+    // Row 2: True ASCII flowing river currents, ripples & wakes
+    // Row 3: Fine micro-ASCII ground stipple (1.5x-2x)
+    // Row 4: Ultra-fine micro-ASCII drifting fog (2x-3.5x+)
+    const ASCII_ROWS = [
+      " .:-=+*o0Q8%#MW@",
+      " .',:-=+*rcunxzoO0Q8%#MW@$",
+      " \u00b7.:;-~=+*o08Q#@",
+      " .,:;'~-+o8Q",
+      " .:'-~+*",
+    ];
+
+    function buildMultiRowAsciiAtlas() {
+      const cols = 26;
+      const rows = ASCII_ROWS.length;
+      const tileW = 28;
+      const tileH = 40;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = cols * tileW;
+      canvas.height = rows * tileH;
+      const ctx = canvas.getContext('2d');
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (let r = 0; r < rows; r++) {
+        const ramp = ASCII_ROWS[r];
+        // Give ground/fog micro-rows slightly heavier bold strokes so 2-3px micro cells stay legible
+        ctx.font = r >= 3
+          ? '700 34px "JetBrains Mono", Consolas, monospace'
+          : '700 31px "JetBrains Mono", Consolas, monospace';
+
+        for (let c = 0; c < cols; c++) {
+          const idx = Math.floor((c / (cols - 1)) * (ramp.length - 1) + 0.0001);
+          const ch = ramp[Math.min(ramp.length - 1, idx)];
+          if (ch === ' ') continue;
+          ctx.fillText(ch, c * tileW + tileW * 0.5, r * tileH + tileH * 0.53);
+        }
+      }
+
+      const tex = new THREE.CanvasTexture(canvas);
+      // Linear filtering (without mipmaps to prevent cross-tile bleeding) gives smooth filmic glyph anti-aliasing
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = false;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
+      return { texture: tex, cols, rows };
+    }
+
+    // Razor-sharp 8-cell monospace typographic grass/leaf/flower atlas:
+    // 0:'\', 1:'|', 2:'/', 3:'\'', 4:',', 5:'o', 6:'*', 7:'·'
+    function buildTypographicFoliageAtlas() {
+      const chars = ['\\', '|', '/', "'", ',', 'o', '*', '\u00b7'];
+      const tileW = 48;
+      const tileH = 64;
+      const canvas = document.createElement('canvas');
+      canvas.width = chars.length * tileW;
+      canvas.height = tileH;
+      const ctx = canvas.getContext('2d');
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (let i = 0; i < chars.length; i++) {
+        if (i < 3) {
+          // Crisp thin typographic grass & tree-leaf strokes
+          ctx.font = '600 50px "JetBrains Mono", Consolas, monospace';
+        } else if (i < 5) {
+          ctx.font = '600 44px "JetBrains Mono", Consolas, monospace';
+        } else {
+          ctx.font = '700 38px "JetBrains Mono", Consolas, monospace';
+        }
+        ctx.fillText(chars[i], i * tileW + tileW * 0.5, tileH * 0.52);
+      }
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = true;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
+      return { texture: tex, count: chars.length };
+    }
+
+    // Tileable value noise + FBM for mipmapped anti-aliasing procedural normal maps
+    function hash2(ix, iy) {
+      const n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+      return n - Math.floor(n);
+    }
+
+    function tileNoise(x, y, period) {
+      const px = ((x % period) + period) % period;
+      const py = ((y % period) + period) % period;
+      const ix = Math.floor(px);
+      const iy = Math.floor(py);
+      const fx = px - ix;
+      const fy = py - iy;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uy = fy * fy * (3 - 2 * fy);
+      const ix1 = (ix + 1) % period;
+      const iy1 = (iy + 1) % period;
+      const a = hash2(ix, iy);
+      const b = hash2(ix1, iy);
+      const c = hash2(ix, iy1);
+      const d = hash2(ix1, iy1);
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function tileFbm(u, v, baseFreq) {
+      let val = 0;
+      let amp = 0.5;
+      let freq = baseFreq;
+      for (let o = 0; o < 4; o++) {
+        val += amp * tileNoise(u * freq, v * freq, freq);
+        freq *= 2;
+        amp *= 0.5;
+      }
+      return val;
+    }
+
+    function createMipmappedNormalMap(size, heightFn, bumpScale, maxAniso) {
+      const hField = new Float32Array(size * size);
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          hField[y * size + x] = heightFn(x / size, y / size);
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const img = ctx.createImageData(size, size);
+      const data = img.data;
+
+      for (let y = 0; y < size; y++) {
+        const ym = (y - 1 + size) % size;
+        const yp = (y + 1) % size;
+        for (let x = 0; x < size; x++) {
+          const xm = (x - 1 + size) % size;
+          const xp = (x + 1) % size;
+
+          const dx = (hField[y * size + xm] - hField[y * size + xp]) * bumpScale;
+          const dy = (hField[ym * size + x] - hField[yp * size + x]) * bumpScale;
+          const dz = 1.0;
+          const invLen = 1.0 / Math.hypot(dx, dy, dz);
+
+          const idx = (y * size + x) * 4;
+          data[idx + 0] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
+          data[idx + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+          data[idx + 2] = Math.round((dz * invLen * 0.5 + 0.5) * 255);
+          data[idx + 3] = 255;
+        }
+      }
+
+      ctx.putImageData(img, 0, 0);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.anisotropy = Math.min(8, maxAniso || 4);
+      tex.needsUpdate = true;
+      return tex;
+    }
+
+    function buildProceduralNormalMaps(maxAniso) {
+      // 1. Weathered gothic stone masonry
+      const stone = createMipmappedNormalMap(256, (u, v) => {
+        const row = Math.floor(v * 8);
+        const shift = (row % 2) * 0.5;
+        const bu = (u * 4 + shift) % 1.0;
+        const bv = (v * 8) % 1.0;
+        const seam = Math.min(1, Math.min(Math.min(bu, 1 - bu) * 13, Math.min(bv, 1 - bv) * 11));
+        const rough = tileFbm(u, v, 8);
+        const crack = Math.abs(tileFbm(u + 0.31, v + 0.17, 10) - 0.5);
+        const fissure = crack < 0.042 ? crack / 0.042 : 1.0;
+        return seam * (0.64 + 0.36 * rough) * (0.58 + 0.42 * fissure);
+      }, 5.5, maxAniso);
+      stone.repeat.set(2, 2);
+
+      // 2. River rock facets
+      const rock = createMipmappedNormalMap(256, (u, v) => {
+        const r1 = 1.0 - Math.abs(tileFbm(u, v, 6) * 2.0 - 1.0);
+        const r2 = 1.0 - Math.abs(tileFbm(u + 0.41, v + 0.27, 10) * 2.0 - 1.0);
+        return r1 * 0.68 + r2 * 0.32;
+      }, 5.8, maxAniso);
+
+      // 3. Ancient gnarled bark
+      const bark = createMipmappedNormalMap(256, (u, v) => {
+        const warp = tileFbm(u, v, 4) * 0.14;
+        const groove = Math.sin((u + warp) * Math.PI * 22) * 0.5 + 0.5;
+        const grain = tileFbm(u * 2, v * 0.5, 8);
+        return groove * 0.68 + grain * 0.32;
+      }, 6.0, maxAniso);
+      bark.repeat.set(2, 2);
+
+      // 4. Smoothly brushed knight armor (filtered gently to avoid pixel strobing during stride)
+      const armor = createMipmappedNormalMap(256, (u, v) => {
+        const dent = tileFbm(u, v, 5);
+        const brush = tileFbm(u * 0.5, v * 3.0, 8);
+        const bevel = Math.min(1, Math.sin(v * Math.PI * 4) * 0.22 + 0.78);
+        return dent * 0.55 + brush * 0.25 + bevel * 0.20;
+      }, 3.2, maxAniso);
+
+      return { stone, rock, bark, armor };
+    }
+
+    /* =========================================================================
+     * 4. V2.1 SURFACE MATERIAL FACTORY (REVERSE-FRESNEL EDGE DARKENING + 2-TIER)
+     * ========================================================================= */
+    function createV21SurfaceMaterial({
+      color,
+      specular = 0xc8dbf5,
+      shininess = 26,
+      normalMap = null,
+      normalScale = 1.5,
+      isCharacter = false,
+      glyphRow = 0,
+      doubleSide = false,
+      sharedUniforms,
+    }) {
+      const mat = new THREE.MeshPhongMaterial({
+        color: new THREE.Color(color),
+        specular: new THREE.Color(specular),
+        shininess,
+        normalMap,
+        normalScale: new THREE.Vector2(normalScale, normalScale),
+        flatShading: false,
+        side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+      });
+
+      mat.userData.glyphRow = glyphRow;
+      mat.userData.baseNormalScale = normalScale;
+
+      const isCharU = { value: isCharacter ? 1.0 : 0.0 };
+      mat.customProgramCacheKey = () => (isCharacter ? 'v21-char-phong' : 'v21-world-phong');
+
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uPlayerPos = sharedUniforms.uPlayerPos;
+        shader.uniforms.uPlayerViewPos = sharedUniforms.uPlayerViewPos;
+        shader.uniforms.uPlayerAuraRadius = sharedUniforms.uPlayerAuraRadius;
+        shader.uniforms.uPlayerAuraIntensity = sharedUniforms.uPlayerAuraIntensity;
+        shader.uniforms.uLocalShadowLift = sharedUniforms.uLocalShadowLift;
+        shader.uniforms.uEdgeDarken = sharedUniforms.uEdgeDarken;
+        shader.uniforms.uOverallLightColor = sharedUniforms.uOverallLightColor;
+        shader.uniforms.uAmbientTintColor = sharedUniforms.uAmbientTintColor;
+        shader.uniforms.uIsCharacter = isCharU;
+
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vV21WorldPos;`
+        );
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          vV21WorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        );
+
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vV21WorldPos;
+          uniform vec3 uPlayerPos;
+          uniform vec3 uPlayerViewPos;
+          uniform float uPlayerAuraRadius;
+          uniform float uPlayerAuraIntensity;
+          uniform float uLocalShadowLift;
+          uniform float uEdgeDarken;
+          uniform vec3 uOverallLightColor;
+          uniform vec3 uAmbientTintColor;
+          uniform float uIsCharacter;`
+        );
+
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <opaque_fragment>',
+          `vec3 v21View = normalize(vViewPosition);
+          float v21GeoNdotV = clamp(abs(dot(normalize(geometryNormal), v21View)), 0.0, 1.0);
+
+          if (uIsCharacter < 0.5) {
+            // Outer Edge Cavity Darkening with a readable dark-slate floor so backsides stay sculpted instead of flat black
+            float edgeProfile = smoothstep(0.03, 0.58, v21GeoNdotV);
+            float edgeMask = mix(1.0, pow(edgeProfile, max(0.35, uEdgeDarken * 0.85)), clamp(uEdgeDarken * 0.55, 0.0, 0.88));
+            edgeMask = max(0.22, edgeMask);
+
+            // Subtle moonlit sky-bounce lift on shadowed backsides (carved by normal map!)
+            float normalUp = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+            vec3 backBounce = diffuseColor.rgb * (uAmbientTintColor * 0.62 + vec3(0.055, 0.072, 0.095)) * (0.48 + 0.52 * normalUp);
+
+            // Decoupled Player Local Aura (castShadow = false): strikes interior cracks facing the player
+            vec3 toPlayerW = (uPlayerPos + vec3(0.0, 1.0, 0.0)) - vV21WorldPos;
+            float distP = length(toPlayerW);
+            float atten = 1.0 - smoothstep(0.35, max(1.2, uPlayerAuraRadius), distP);
+            atten *= atten;
+
+            vec3 pDirView = normalize(uPlayerViewPos + vViewPosition);
+            float pNdotL = max(dot(normalize(normal), pDirView), 0.0);
+            vec3 halfVec = normalize(pDirView + v21View);
+            float pSpec = pow(max(dot(normalize(normal), halfVec), 0.0), 18.0);
+
+            vec3 auraTint = mix(vec3(1.0), uOverallLightColor, 0.65);
+            vec3 localLight = diffuseColor.rgb * auraTint * (pNdotL * uPlayerAuraIntensity * 0.90 + uLocalShadowLift * 0.34) * atten;
+            localLight += auraTint * pSpec * uPlayerAuraIntensity * 0.40 * atten;
+
+            outgoingLight = (outgoingLight + backBounce + localLight) * edgeMask;
+          } else {
+            // Glossy dark-steel Fresnel rim tinted gently by overall scene light
+            float fresnel = pow(1.0 - v21GeoNdotV, 2.2);
+            vec3 rimTint = mix(vec3(0.92, 0.96, 1.0), uOverallLightColor, 0.52);
+            outgoingLight += rimTint * fresnel * 0.76;
+          }
+          #include <opaque_fragment>`
+        );
+      };
+
+      return mat;
+    }
+
+    /* =========================================================================
+     * 5. ENGINE V2.1 LOOKDEV DIORAMA APPLICATION
+     * ========================================================================= */
+    const MAX_WAKE_NODES = 32;
+
+    class EngineV21Sandbox {
+      constructor() {
+        this.canvas = document.getElementById('lookdev-canvas');
+        this.viewportEl = document.getElementById('viewport');
+        this.crosshairEl = document.getElementById('cursor-crosshair');
+        this.toastEl = document.getElementById('toast');
+        this.fpsBadge = document.getElementById('fps-badge');
+        this.gridTelemetry = document.getElementById('grid-telemetry');
+        this.wadeTelemetry = document.getElementById('wade-telemetry');
+
+        this.cfg = { ...MOONLIT_RUINS_DEFAULT };
+        this.debugView = 0;
+        this.autoPatrol = true;
+        this.patrolTime = 0.6;
+
+        // Player & Dash State
+        this.keys = { w: false, a: false, s: false, d: false };
+        this.playerPos = new THREE.Vector3(-2.6, 0, -0.8);
+        this.playerVel = new THREE.Vector3(0, 0, 0);
+        this.playerYaw = 0.65;
+        this.walkPhase = 0;
+        this.moveBlend = 0;
+        this.dashTimer = 0;
+        this.dashCooldown = 0;
+        this.dashDir = new THREE.Vector2(1, 0);
+
+        // Dynamic 32-node water wake ring buffer
+        this.wakeNodes = Array.from({ length: MAX_WAKE_NODES }, () => new THREE.Vector4(0, 0, 99.0, 0));
+        this.wakeDirs = Array.from({ length: MAX_WAKE_NODES }, () => new THREE.Vector2(-INV_SQRT2, INV_SQRT2));
+        this.wakeCursor = 0;
+        this.wakeSpawnAccum = 0;
+        this.standShedAccum = 0;
+
+        // 3/4 Isometric-Angled Perspective Camera
+        this.camState = {
+          yaw: 0.0,
+          pitch: 0.73,
+          distance: 15.2,
+          targetYaw: 0.0,
+          targetPitch: 0.73,
+          targetDistance: 15.2,
+          focus: new THREE.Vector3(-2.0, 0.75, -0.8),
+        };
+
+        this.projVec = new THREE.Vector3();
+        this.drawSize = new THREE.Vector2();
+
+        this.initRenderer();
+        this.initSharedUniforms();
+        this.initAssets();
+        this.initScenes();
+        this.initPostProcess();
+        this.initUI();
+        this.bindInputs();
+
+        this.applyConfigToShaders();
+        this.handleResize();
+        window.addEventListener('resize', () => this.handleResize());
+
+        this.lastTime = performance.now();
+        this.elapsed = 0;
+        this.fpsAccum = 0;
+        this.fpsFrames = 0;
+        this.loop = this.loop.bind(this);
+        requestAnimationFrame(this.loop);
+      }
+
+      initRenderer() {
+        this.renderer = new THREE.WebGLRenderer({
+          canvas: this.canvas,
+          antialias: false,
+          alpha: false,
+          powerPreference: 'high-performance',
+        });
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        this.renderer.autoClear = false;
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.renderer.shadowMap.autoUpdate = false;
+        this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+
+        this.camera = new THREE.PerspectiveCamera(36, 1, 0.5, 90);
+      }
+
+      initSharedUniforms() {
+        this.sharedUniforms = {
+          uPlayerPos: { value: this.playerPos.clone() },
+          uPlayerViewPos: { value: new THREE.Vector3(0, 0, -10) },
+          uPlayerAuraRadius: { value: this.cfg.playerAuraRadius },
+          uPlayerAuraIntensity: { value: this.cfg.playerAuraIntensity },
+          uLocalShadowLift: { value: this.cfg.localShadowLift },
+          uEdgeDarken: { value: this.cfg.outerEdgeDarkening },
+          uKeyLightDir: { value: new THREE.Vector3(0, 1, 0) },
+          uOverallLightColor: { value: new THREE.Color(this.cfg.overallLightColor) },
+          uAmbientTintColor: { value: new THREE.Color(this.cfg.ambientTintColor) },
+          uGroundDetail: { value: this.cfg.groundDetail },
+          uTime: { value: 0 },
+        };
+      }
+
+      initAssets() {
+        this.asciiAtlas = buildMultiRowAsciiAtlas();
+        this.foliageAtlas = buildTypographicFoliageAtlas();
+        this.normals = buildProceduralNormalMaps(this.renderer.capabilities.getMaxAnisotropy());
+        this.normalMappedMaterials = [];
+      }
+
+      initScenes() {
+        // World Scene hosts groundMesh (Pass 1a), waterBaseMesh (Pass 1b), worldSolidsGroup & waterFoamMesh (Pass 2)
+        // Keeping groundMesh + worldSolidsGroup in the same scene guarantees identical Three.js PCFSoftShadowMap!
+        this.worldScene = new THREE.Scene();
+        this.worldSolidsGroup = new THREE.Group();
+        this.worldScene.add(this.worldSolidsGroup);
+
+        this.charScene = new THREE.Scene();
+        this.grassScene = new THREE.Scene();
+        this.treeCanopyScene = new THREE.Scene();
+        this.atmoScene = new THREE.Scene();
+
+        // Single Primary Shadow-Casting Moonlight (Texel-Snapped!)
+        this.hemiLight = new THREE.HemisphereLight(0x88a8d0, 0x0a1a10, 0.34);
+        this.worldScene.add(this.hemiLight);
+
+        this.keyLight = new THREE.DirectionalLight(0xdceaff, this.cfg.keyLightIntensity);
+        this.keyLight.castShadow = true;
+        this.keyLight.shadow.mapSize.set(2048, 2048);
+        this.keyLight.shadow.camera.near = 2;
+        this.keyLight.shadow.camera.far = 48;
+        this.shadowHalfExtent = 16.5;
+        this.keyLight.shadow.camera.left = -this.shadowHalfExtent;
+        this.keyLight.shadow.camera.right = this.shadowHalfExtent;
+        this.keyLight.shadow.camera.top = this.shadowHalfExtent;
+        this.keyLight.shadow.camera.bottom = -this.shadowHalfExtent;
+        this.keyLight.shadow.bias = -0.00045;
+        this.keyLight.shadow.normalBias = 0.032;
+        this.worldScene.add(this.keyLight);
+        this.worldScene.add(this.keyLight.target);
+
+        // Dedicated character scene lighting (matching primary angle + Fresnel rim)
+        this.charHemi = new THREE.HemisphereLight(0x88a8d0, 0x101820, 0.55);
+        this.charScene.add(this.charHemi);
+
+        this.charKey = new THREE.DirectionalLight(0xdceaff, this.cfg.keyLightIntensity * 1.05);
+        this.charKey.position.set(8, 14.5, -12);
+        this.charScene.add(this.charKey);
+
+        this.charRim = new THREE.DirectionalLight(0xd8ecff, 1.35);
+        this.charRim.position.set(-10, 8, 10);
+        this.charScene.add(this.charRim);
+
+        // Shared override materials for depth prepass & silhouette masks
+        this.depthOnlyMat = new THREE.MeshBasicMaterial({
+          colorWrite: false,
+          depthWrite: true,
+          side: THREE.DoubleSide,
+        });
+        this.worldSolidMaskMat = new THREE.MeshBasicMaterial({
+          color: 0x00ffff, // G = Black Bloom seed, B = Solid World flag
+          side: THREE.DoubleSide,
+        });
+        this.charMaskMat = new THREE.MeshBasicMaterial({
+          color: 0xff0000, // R = Character silhouette mask
+          side: THREE.DoubleSide,
+        });
+
+        // Assemble all diorama layers
+        this.buildMicroAsciiGroundMesh();
+        this.buildDynamicWaterLayers();
+        this.buildRuinsArchRocksAndTrunk();
+        this.buildKnightRig();
+        this.buildFineTypographicGrassAndTreeCanopy();
+        this.buildMicroAsciiFogMesh();
+      }
+
+      /* --- Layer 1A: High-Detail Procedural Ground (Driven by groundDetail & groundDensity) --- */
+      buildMicroAsciiGroundMesh() {
+        const groundGeo = new THREE.PlaneGeometry(34, 34, 1, 1);
+        this.groundColorUniform = { value: new THREE.Color(this.cfg.groundColor) };
+
+        const mat = new THREE.MeshPhongMaterial({
+          color: new THREE.Color(0xffffff),
+          specular: new THREE.Color(0x102218),
+          shininess: 14,
+        });
+
+        mat.customProgramCacheKey = () => 'v22-ground-detail';
+        mat.onBeforeCompile = (shader) => {
+          shader.uniforms.uGroundColor = this.groundColorUniform;
+          shader.uniforms.uGroundDetail = this.sharedUniforms.uGroundDetail;
+          shader.uniforms.uKeyLightDir = this.sharedUniforms.uKeyLightDir;
+          shader.uniforms.uOverallLightColor = this.sharedUniforms.uOverallLightColor;
+          shader.uniforms.uAmbientTintColor = this.sharedUniforms.uAmbientTintColor;
+          shader.uniforms.uPlayerPos = this.sharedUniforms.uPlayerPos;
+          shader.uniforms.uPlayerAuraRadius = this.sharedUniforms.uPlayerAuraRadius;
+          shader.uniforms.uPlayerAuraIntensity = this.sharedUniforms.uPlayerAuraIntensity;
+          shader.uniforms.uLocalShadowLift = this.sharedUniforms.uLocalShadowLift;
+
+          shader.vertexShader = shader.vertexShader.replace(
+            '#include <common>',
+            `#include <common>
+            varying vec3 vGPos;`
+          );
+          shader.vertexShader = shader.vertexShader.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vGPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+          );
+
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <common>',
+            `#include <common>
+            varying vec3 vGPos;
+            uniform vec3 uGroundColor;
+            uniform float uGroundDetail;
+            uniform vec3 uKeyLightDir;
+            uniform vec3 uOverallLightColor;
+            uniform vec3 uAmbientTintColor;
+            uniform vec3 uPlayerPos;
+            uniform float uPlayerAuraRadius;
+            uniform float uPlayerAuraIntensity;
+            uniform float uLocalShadowLift;
+
+            float gh(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+            float gn(vec2 p) {
+              vec2 i = floor(p), f = fract(p);
+              f = f * f * (3.0 - 2.0 * f);
+              return mix(mix(gh(i), gh(i + vec2(1.0, 0.0)), f.x), mix(gh(i + vec2(0.0, 1.0)), gh(i + vec2(1.0, 1.0)), f.x), f.y);
+            }
+            float gHeight(vec2 xz) {
+              float h = gn(xz * 0.55) * 0.45
+                      + gn(xz * 1.95) * 0.30
+                      + gn(xz * 5.60) * 0.17
+                      + gn(xz * 13.5) * 0.08;
+              return h;
+            }`
+          );
+
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <color_fragment>',
+            `#include <color_fragment>
+            float uR = (vGPos.x + vGPos.z) * 0.70710678;
+            float vR = (vGPos.z - vGPos.x) * 0.70710678;
+            float rCenter = 1.55 * sin(vR * 0.24) + 3.05;
+            float rHalf = 3.1 + 0.36 * sin(vR * 0.36 + 0.6);
+            float rSdf = abs(uR - rCenter) - rHalf;
+            if (rSdf < 0.0) discard;
+
+            float det = max(0.0, uGroundDetail);
+
+            // Multi-octave soil grain, mossy patches, pebbles & creek bank scree
+            float hC = gHeight(vGPos.xz);
+            float hX = gHeight(vGPos.xz + vec2(0.09, 0.0));
+            float hZ = gHeight(vGPos.xz + vec2(0.0, 0.09));
+            vec3 gNormal = normalize(vec3((hC - hX) * (2.6 * det), 1.0, (hC - hZ) * (2.6 * det)));
+
+            float nMoss = smoothstep(0.42, 0.76, gn(vGPos.xz * 0.65 + vec2(4.2, -1.7)));
+            float nPebble = smoothstep(0.58, 0.86, gn(vGPos.xz * 6.8)) * min(1.0, det * 0.85);
+            float nGrain = gn(vGPos.xz * 15.0);
+
+            float trailDist = abs(vGPos.z - (-0.85 + sin(vGPos.x * 0.26) * 1.4));
+            float trailMask = 1.0 - smoothstep(0.75, 2.05, trailDist);
+            float bankEdge = 1.0 - smoothstep(0.0, 1.35, rSdf);
+
+            // Base earth + moss patches + damp trail + rocky shoreline pebbles
+            vec3 baseEarth = uGroundColor * (1.25 + (hC * 1.35 + nGrain * 0.55) * det);
+            vec3 mossTint  = mix(uGroundColor * 1.85, vec3(0.045, 0.145, 0.075), 0.45);
+            vec3 trailEarth = mix(uGroundColor * 1.9, uOverallLightColor * 0.14 + uAmbientTintColor * 0.16, 0.55) * (0.72 + 0.65 * hC * min(1.6, 0.5 + det));
+            vec3 bankRock  = mix(uGroundColor, uAmbientTintColor * 0.24 + uOverallLightColor * 0.10, 0.62) * (0.65 + 0.85 * nPebble + 0.35 * hC);
+
+            vec3 surf = mix(baseEarth, mossTint, nMoss * min(1.0, det * 0.65) * 0.65);
+            surf = mix(surf, trailEarth, trailMask * 0.70);
+            surf = mix(surf, bankRock, bankEdge * 0.72);
+            surf += (uOverallLightColor * 0.065) * nPebble * (0.35 + 0.65 * trailMask + 0.75 * bankEdge);
+
+            // Procedural normal-map relief responding to fixed primary light direction
+            float bumpNdotL = clamp(dot(gNormal, normalize(uKeyLightDir)), 0.15, 1.35);
+            float reliefShade = mix(1.0, 0.48 + 0.92 * bumpNdotL, clamp(det * 0.62, 0.0, 1.0));
+            diffuseColor.rgb = surf * reliefShade;`
+          );
+
+          shader.fragmentShader = shader.fragmentShader.replace(
+            '#include <opaque_fragment>',
+            `// Non-shadowing player aura lifts shadowed micro-ASCII ground pockets gently
+            float distP = length(vGPos.xz - uPlayerPos.xz);
+            float pLift = 1.0 - smoothstep(0.45, max(1.4, uPlayerAuraRadius), distP);
+            pLift *= pLift;
+            vec3 liftTint = mix(vec3(1.0), uOverallLightColor, 0.55);
+            outgoingLight += diffuseColor.rgb * liftTint * (0.42 + pLift * (1.35 * uLocalShadowLift + 0.68 * uPlayerAuraIntensity));
+            #include <opaque_fragment>`
+          );
+        };
+
+        this.groundMesh = new THREE.Mesh(groundGeo, mat);
+        this.groundMesh.rotation.x = -Math.PI / 2;
+        this.groundMesh.position.y = 0;
+        this.groundMesh.receiveShadow = true;
+        this.worldScene.add(this.groundMesh);
+      }
+
+      /* --- Layer 1B & 2B: Dynamic Non-Static Water (32-Node Downstream Wake + 8-Rock Curl Flow) --- */
+      buildDynamicWaterLayers() {
+        const rockArr = RIVER_ROCKS.map((r) => new THREE.Vector4(r.x, r.z, r.r, r.h));
+
+        const sharedWaterGLSL = `
+          float riverSdfFn(vec2 xz) {
+            float u = (xz.x + xz.y) * 0.70710678;
+            float v = (xz.y - xz.x) * 0.70710678;
+            float center = 1.55 * sin(v * 0.24) + 3.05;
+            float halfW = 3.1 + 0.36 * sin(v * 0.36 + 0.6);
+            return abs(u - center) - halfW;
+          }
+
+          float wHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float wNoise(vec2 p) {
+            vec2 i = floor(p), f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(wHash(i), wHash(i + vec2(1.0, 0.0)), f.x), mix(wHash(i + vec2(0.0, 1.0)), wHash(i + vec2(1.0, 1.0)), f.x), f.y);
+          }
+          float wFbm(vec2 p) {
+            float v = 0.0, a = 0.5;
+            for (int i = 0; i < 3; i++) {
+              v += a * wNoise(p);
+              p *= 2.04;
+              a *= 0.5;
+            }
+            return v;
+          }
+
+          // Dual-phase animated flow-map advection along singularity-free potential-flow stream coordinates
+          float dualPhaseFlowFbm(vec2 streamCoord, float time, float speed, float scale) {
+            vec2 streamUV = vec2(streamCoord.x * scale * 1.25, streamCoord.y * scale * 0.46);
+
+            float cycle = time * (0.04 + speed * 0.55);
+            float p0 = fract(cycle);
+            float p1 = fract(cycle + 0.5);
+            float blend = abs(2.0 * p0 - 1.0);
+
+            float n0 = wFbm(streamUV - vec2(0.0, p0 * 2.6));
+            float n1 = wFbm(streamUV - vec2(0.0, p1 * 2.6) + vec2(4.3, 2.7));
+            return mix(n0, n1, blend);
+          }
+
+          // Crisp procedural cratered lunar disc (dark maria + crater rims + limb darkening)
+          float evaluateMoonCraterPattern(vec2 md, float radius) {
+            float r = length(md) / radius;
+            if (r > 1.0) return 0.0;
+
+            float limb = smoothstep(1.0, 0.84, r) * (0.58 + 0.42 * sqrt(max(0.0, 1.0 - r * r * 0.78)));
+            // Broad lunar seas (Maria)
+            float maria = smoothstep(0.38, 0.66, wFbm(md * 1.15 + vec2(1.4, -0.8)));
+            float highlands = mix(0.94, 0.30, maria);
+
+            // Distinct crater rings & shadowed basins
+            float c1 = length(md - vec2(-0.42,  0.34));
+            float c2 = length(md - vec2( 0.50, -0.26));
+            float c3 = length(md - vec2(-0.14, -0.52));
+            float c4 = length(md - vec2( 0.28,  0.48));
+            float craterShade = 1.0;
+            craterShade -= smoothstep(0.42, 0.14, c1) * 0.42;
+            craterShade += (1.0 - smoothstep(0.0, 0.10, abs(c1 - 0.36))) * 0.24;
+            craterShade -= smoothstep(0.32, 0.10, c2) * 0.38;
+            craterShade += (1.0 - smoothstep(0.0, 0.08, abs(c2 - 0.27))) * 0.22;
+            craterShade -= smoothstep(0.28, 0.08, c3) * 0.34;
+            craterShade += (1.0 - smoothstep(0.0, 0.07, abs(c3 - 0.23))) * 0.18;
+            craterShade -= smoothstep(0.22, 0.06, c4) * 0.30;
+
+            float microGrain = 0.86 + 0.26 * wNoise(md * 5.2);
+            return clamp(limb * highlands * craterShade * microGrain, 0.0, 1.0);
+          }
+
+          void evaluateCreekDynamics(
+            vec2 xz,
+            vec4 rocks[8],
+            vec4 wakeNodes[32],
+            vec2 wakeDirs[32],
+            vec3 playerPos,
+            float playerInRiver,
+            float time,
+            float flowSpeed,
+            out vec2 streamCoord,
+            out float rockFoam,
+            out float dynamicWake,
+            out float waveRipple
+          ) {
+            vec2 baseDir = vec2(-0.70710678, 0.70710678);
+            vec2 perpDir = vec2( 0.70710678, 0.70710678);
+            // Fixed orthogonal river space (u = cross-stream, v = downstream) — zero seam discontinuities!
+            streamCoord = vec2(dot(xz, perpDir), dot(xz, baseDir));
+            float calmRate = 0.55 + flowSpeed * 2.4;
+            rockFoam = 0.0;
+
+            // 1. Singularity-free 2D potential-flow streamlines & gentle collars around all 8 creek rocks
+            for (int i = 0; i < 8; i++) {
+              vec2 rPos = rocks[i].xy;
+              float rRad = rocks[i].z;
+              vec2 d = xz - rPos;
+              float r2 = dot(d, d);
+              float dist = sqrt(r2);
+              float rad2 = rRad * rRad * 1.45;
+              float sPerp = dot(d, perpDir);
+              float sDown = dot(d, baseDir);
+
+              // Smooth potential-flow deflection around circular obstacle (continuous across sPerp = 0)
+              float falloff = exp(-r2 / max(0.45, rad2 * 3.4));
+              streamCoord.x -= sPerp * (rad2 / (r2 + rad2 * 0.55)) * falloff * 0.88;
+              streamCoord.y -= (rad2 / (r2 + rad2 * 0.75)) * falloff * 0.28;
+
+              vec2 n = d / max(dist, 0.001);
+              float into = dot(baseDir, n);
+              float waveTick = 0.68 + 0.32 * sin(dist * 4.2 - time * calmRate);
+              float bowCollar = (1.0 - smoothstep(0.0, 0.38, abs(dist - rRad * 1.12))) * (0.45 + 0.55 * smoothstep(-0.3, 0.85, -into));
+
+              float vArm = abs(abs(sPerp) - (rRad * 0.62 + max(0.0, sDown) * 0.24));
+              float animPulse = 0.68 + 0.32 * sin(sDown * 3.4 - time * calmRate);
+              float vLine = (1.0 - smoothstep(0.0, 0.28, vArm)) * smoothstep(0.0, 0.45, sDown) * (1.0 - smoothstep(1.8, 4.0, sDown)) * animPulse;
+              float eddy = (1.0 - smoothstep(0.0, rRad * 0.95, abs(sPerp))) * smoothstep(0.1, 0.6, sDown) * (1.0 - smoothstep(1.0, 2.5, sDown)) * waveTick;
+
+              rockFoam += bowCollar * 0.68 * waveTick + vLine * 0.62 + eddy * 0.28;
+            }
+
+            // 2. Live 32-node dynamic wake ring buffer (smoothly advected downstream in JS)
+            dynamicWake = 0.0;
+            waveRipple = 0.0;
+            for (int i = 0; i < 32; i++) {
+              vec4 wn = wakeNodes[i];
+              float age = wn.z;
+              float inten = wn.w;
+              if (age > 2.8 || inten <= 0.001) continue;
+
+              vec2 d = xz - wn.xy;
+              float dist = length(d);
+              float lifeFade = (1.0 - smoothstep(0.0, 2.8, age)) * smoothstep(0.0, 0.14, age);
+
+              float rOuter = 0.20 + age * (0.72 + inten * 0.28);
+              float rInner = max(0.08, rOuter - 0.30);
+              float ringOuter = 1.0 - smoothstep(0.0, 0.18 + age * 0.06, abs(dist - rOuter));
+              float ringInner = 1.0 - smoothstep(0.0, 0.16 + age * 0.05, abs(dist - rInner));
+
+              vec2 wDir = wakeDirs[i];
+              float along = dot(d, wDir);
+              float crossW = abs(dot(d, vec2(-wDir.y, wDir.x)));
+              float vortex = (1.0 - smoothstep(0.0, 0.28 + age * 0.24, crossW))
+                           * (1.0 - smoothstep(0.0, 0.52 + age * 0.38, abs(along)));
+
+              float contrib = (ringOuter * 0.72 + ringInner * 0.36 + vortex * 0.40) * lifeFade * inten;
+              dynamicWake += contrib;
+              waveRipple += (ringOuter - ringInner * 0.55) * lifeFade * inten;
+            }
+
+            // 3. Calm, non-oscillating potential-flow parting around standing player boots
+            if (playerInRiver > 0.5) {
+              vec2 pd = xz - playerPos.xz;
+              float pR2 = dot(pd, pd);
+              float pDist = sqrt(pR2);
+              float pPerp = dot(pd, perpDir);
+              float pDown = dot(pd, baseDir);
+
+              float pFalloff = exp(-pR2 / 2.2);
+              streamCoord.x -= pPerp * (0.48 / (pR2 + 0.35)) * pFalloff * 0.82;
+
+              float bow = (1.0 - smoothstep(0.0, 0.30, abs(pDist - 0.48))) * (0.75 + 0.25 * sin(pDist * 4.5 - time * calmRate * 1.1));
+              float vArm = abs(abs(pPerp) - (0.30 + max(0.0, pDown) * 0.24));
+              float ribbonAnim = 0.72 + 0.28 * sin(pDown * 3.2 - time * calmRate * 1.15);
+              float vRib = (1.0 - smoothstep(0.0, 0.24, vArm)) * smoothstep(0.0, 0.35, pDown) * (1.0 - smoothstep(1.6, 3.4, pDown)) * ribbonAnim;
+
+              dynamicWake += bow * 0.42 + vRib * 0.52;
+              waveRipple += bow * 0.28;
+            }
+          }
+        `;
+
+        const waterVert = `
+          varying vec3 vWPos;
+          void main() {
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `;
+
+        this.waterBaseUniforms = {
+          uTime: this.sharedUniforms.uTime,
+          uRocks: { value: rockArr },
+          uWakeNodes: { value: this.wakeNodes },
+          uWakeDirs: { value: this.wakeDirs },
+          uPlayerPos: this.sharedUniforms.uPlayerPos,
+          uPlayerInRiver: { value: 0 },
+          uFlowSpeed: { value: this.cfg.waterFlowSpeed },
+          uWakeStrength: { value: this.cfg.wakeStrength },
+          uWaterMode: { value: 1 },
+          uReflTex: { value: null },
+          uResolution: { value: new THREE.Vector2(1, 1) },
+        };
+
+        // Unified river surface (True ASCII flowing currents, wakes, cratered moon & mirrored knight reflection)
+        const waterBaseMat = new THREE.ShaderMaterial({
+          vertexShader: waterVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec3 vWPos;
+            uniform float uTime;
+            uniform vec4 uRocks[8];
+            uniform vec4 uWakeNodes[32];
+            uniform vec2 uWakeDirs[32];
+            uniform vec3 uPlayerPos;
+            uniform float uPlayerInRiver;
+            uniform float uFlowSpeed;
+            uniform float uWakeStrength;
+            uniform int uWaterMode;
+            uniform sampler2D uReflTex;
+            uniform vec2 uResolution;
+
+            ${sharedWaterGLSL}
+
+            void main() {
+              float sdf = riverSdfFn(vWPos.xz);
+              if (sdf > 0.05) discard;
+
+              vec2 streamCoord;
+              float rockFoam, dynWake, waveRip;
+              evaluateCreekDynamics(
+                vWPos.xz, uRocks, uWakeNodes, uWakeDirs, uPlayerPos, uPlayerInRiver,
+                uTime, uFlowSpeed, streamCoord, rockFoam, dynWake, waveRip
+              );
+
+              float calmRate = 0.55 + uFlowSpeed * 2.4;
+              float depthMask = smoothstep(0.0, -2.2, sdf);
+              vec3 shallowCol = vec3(0.018, 0.044, 0.072);
+              vec3 deepCol    = vec3(0.008, 0.022, 0.044);
+              vec3 col = mix(shallowCol, deepCol, depthMask);
+
+              // Smooth potential-flow water current sheen (zero diagonal seams)
+              float sheen = dualPhaseFlowFbm(streamCoord, uTime, uFlowSpeed, 0.90);
+              col += vec3(0.032, 0.062, 0.104) * smoothstep(0.24, 0.78, sheen) * (0.45 + 0.55 * depthMask);
+
+              // Bank overhang shadow under dark grassy lip
+              float bankShadow = smoothstep(-0.85, -0.02, sdf);
+              col = mix(col, vec3(0.002, 0.005, 0.010), bankShadow * 0.88);
+
+              // Exact-height planar mirrored reflection of knight, gently warped by calm ripples
+              vec2 refUv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+              refUv.x += (sin(vWPos.z * 9.0 + uTime * calmRate * 1.4) * 0.0018 + waveRip * 0.0065 * uWakeStrength);
+              refUv.y += waveRip * 0.0030 * uWakeStrength;
+              vec4 ref = texture2D(uReflTex, clamp(refUv, vec2(0.001), vec2(0.999)));
+              float scan = 0.84 + 0.16 * sin(vWPos.z * 11.0 - uTime * calmRate * 1.6);
+              float refVis = ref.a * smoothstep(0.02, -0.14, sdf);
+              vec3 refContrib = ref.rgb * refVis * 0.92 * scan;
+
+              if (uWaterMode == 1) {
+                // True ASCII River Mode: fold flowing wave ribbons, shoreline lapping, glints,
+                // dynamic wakes & crisp cratered lunar disc directly into waterBaseRT!
+                float ribbon = dualPhaseFlowFbm(streamCoord, uTime, uFlowSpeed, 1.32);
+                float flowWave = smoothstep(0.46, 0.84, ribbon) * 0.34;
+                float streak = smoothstep(0.66, 0.88, ribbon) * 0.42;
+
+                // Gentle cross-stream ripple cadence for readable ASCII wave bands (~, -, =)
+                float waveBand = 0.5 + 0.5 * sin(streamCoord.y * 3.1 - uTime * calmRate * 0.95 + ribbon * 4.2);
+                float subtleRipple = smoothstep(0.42, 0.92, waveBand) * (1.0 - bankShadow * 0.82) * 0.16;
+
+                // Shoreline lapping foam
+                float shoreBand = smoothstep(-0.50, -0.18, sdf) * (1.0 - smoothstep(-0.16, -0.04, sdf));
+                float shoreAnim = 0.55 + 0.45 * sin(streamCoord.y * 4.2 - uTime * calmRate);
+                float shoreFoam = shoreBand * shoreAnim * 0.46;
+
+                // Calm sparse glints drifting downstream
+                vec2 driftPos = vec2(streamCoord.x, streamCoord.y - uTime * (0.18 + uFlowSpeed * 1.1));
+                float glint = smoothstep(0.974, 1.0, wHash(floor(driftPos * 1.8) + floor(uTime * 1.1) * 7.0)) * 0.62;
+
+                float foamEnergy = flowWave + streak + subtleRipple + shoreFoam
+                                 + (rockFoam * 0.65 + dynWake * 1.05) * uWakeStrength + glint;
+                vec3 foamCol = mix(vec3(0.24, 0.44, 0.68), vec3(0.90, 0.96, 1.0), clamp(foamEnergy * 0.85, 0.0, 1.0)) * clamp(foamEnergy, 0.0, 1.15);
+
+                // Crisp cratered ASCII Moon disc reflected in the river channel
+                vec2 moonCenter = vec2(3.4, 0.6) + uPlayerPos.xz * 0.08;
+                vec2 md = vWPos.xz - moonCenter;
+                md.x += sin(vWPos.z * 9.5 - uTime * calmRate * 1.45) * 0.055 + waveRip * 0.09;
+                float moonCrater = evaluateMoonCraterPattern(md, 1.78) * (1.0 - bankShadow * 0.90);
+                float moonScan = 0.82 + 0.18 * sin(vWPos.z * 14.0 - uTime * calmRate * 1.7);
+                float moonLum = moonCrater * moonScan * 0.82;
+                vec3 moonCol = mix(vec3(0.26, 0.38, 0.56), vec3(0.88, 0.94, 1.0), moonCrater) * moonLum;
+
+                col = col + foamCol + refContrib;
+                if (moonLum > 0.06) {
+                  col = max(col, moonCol + foamCol * 0.35);
+                }
+
+                // Alpha channel encodes glyph row selection in compositeMat:
+                // 0.62 = Row 2 flowing water waves/foam, 1.0 = Row 1 rich craters/knight reflection
+                float highDetailMask = (moonLum > 0.08 || refVis > 0.25) ? 1.0 : 0.62;
+                gl_FragColor = vec4(col, highDetailMask);
+              } else {
+                // Hybrid Smooth + ASCII comparison mode
+                vec2 moonCenter = vec2(3.4, 0.6) + uPlayerPos.xz * 0.08;
+                vec2 md = vWPos.xz - moonCenter;
+                float moonHalo = (1.0 - smoothstep(1.3, 2.6, length(md))) * (1.0 - bankShadow * 0.88);
+                col += vec3(0.035, 0.052, 0.075) * moonHalo;
+                col += refContrib * 0.82;
+
+                float wakeGlow = (rockFoam * 0.35 + dynWake * 0.58) * uWakeStrength;
+                col += vec3(0.045, 0.080, 0.125) * clamp(wakeGlow, 0.0, 1.15);
+
+                gl_FragColor = vec4(col, 1.0);
+              }
+            }
+          `,
+          uniforms: this.waterBaseUniforms,
+          depthWrite: true,
+        });
+
+        const waterGeo = new THREE.PlaneGeometry(34, 34, 1, 1);
+        this.waterBaseMesh = new THREE.Mesh(waterGeo, waterBaseMat);
+        this.waterBaseMesh.rotation.x = -Math.PI / 2;
+        this.waterBaseMesh.position.y = -0.06;
+        this.worldScene.add(this.waterBaseMesh);
+
+        // ASCII-quantized dynamic foam streaks, rock wakes & downstream splash rings (Row 2)
+        this.waterFoamUniforms = {
+          uTime: this.sharedUniforms.uTime,
+          uRocks: this.waterBaseUniforms.uRocks,
+          uWakeNodes: this.waterBaseUniforms.uWakeNodes,
+          uWakeDirs: this.waterBaseUniforms.uWakeDirs,
+          uPlayerPos: this.sharedUniforms.uPlayerPos,
+          uPlayerInRiver: this.waterBaseUniforms.uPlayerInRiver,
+          uFlowSpeed: this.waterBaseUniforms.uFlowSpeed,
+          uWakeStrength: this.waterBaseUniforms.uWakeStrength,
+        };
+
+        const waterFoamMat = new THREE.ShaderMaterial({
+          vertexShader: waterVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec3 vWPos;
+            uniform float uTime;
+            uniform vec4 uRocks[8];
+            uniform vec4 uWakeNodes[32];
+            uniform vec2 uWakeDirs[32];
+            uniform vec3 uPlayerPos;
+            uniform float uPlayerInRiver;
+            uniform float uFlowSpeed;
+            uniform float uWakeStrength;
+
+            ${sharedWaterGLSL}
+
+            void main() {
+              float sdf = riverSdfFn(vWPos.xz);
+              if (sdf > -0.04) discard;
+
+              vec2 streamCoord;
+              float rockFoam, dynWake, waveRip;
+              evaluateCreekDynamics(
+                vWPos.xz, uRocks, uWakeNodes, uWakeDirs, uPlayerPos, uPlayerInRiver,
+                uTime, uFlowSpeed, streamCoord, rockFoam, dynWake, waveRip
+              );
+
+              float calmRate = 0.55 + uFlowSpeed * 2.4;
+              float bankShadow = smoothstep(-0.75, -0.04, sdf);
+
+              // 1. Crisp, high-definition cratered ASCII Moon reflected in the channel!
+              vec2 moonCenter = vec2(3.4, 0.6) + uPlayerPos.xz * 0.08;
+              vec2 md = vWPos.xz - moonCenter;
+              float rippleSlice = sin(vWPos.z * 9.5 - uTime * calmRate * 1.45) * 0.055 + waveRip * 0.09;
+              md.x += rippleSlice;
+              float moonCrater = evaluateMoonCraterPattern(md, 1.78) * (1.0 - bankShadow * 0.90);
+              // Subtle dark water-scanline breakup across lunar reflection
+              float moonScan = 0.80 + 0.20 * sin(vWPos.z * 14.0 - uTime * calmRate * 1.7);
+              float moonLum = moonCrater * moonScan * 0.76;
+
+              // 2. Smooth potential-flow foam streaks curving around boulders
+              float ribbon = dualPhaseFlowFbm(streamCoord, uTime, uFlowSpeed, 1.25);
+              float streak = smoothstep(0.64, 0.86, ribbon) * 0.48;
+
+              // Shoreline lapping foam
+              float shoreBand = smoothstep(-0.50, -0.18, sdf) * (1.0 - smoothstep(-0.16, -0.04, sdf));
+              float shoreAnim = 0.55 + 0.45 * sin(streamCoord.y * 4.2 - uTime * calmRate);
+              float shoreFoam = shoreBand * shoreAnim * 0.48;
+
+              // Calm sparse glints drifting downstream
+              vec2 driftPos = vec2(streamCoord.x, streamCoord.y - uTime * (0.18 + uFlowSpeed * 1.1));
+              float glint = smoothstep(0.974, 1.0, wHash(floor(driftPos * 1.8) + floor(uTime * 1.1) * 7.0)) * 0.68;
+
+              float totalFoam = streak + shoreFoam + (rockFoam * 0.65 + dynWake * 1.05) * uWakeStrength + glint;
+              float combined = max(moonLum, totalFoam);
+              if (combined < 0.14) discard;
+
+              vec3 foamCol = mix(vec3(0.42, 0.62, 0.84), vec3(0.92, 0.96, 1.0), clamp(totalFoam, 0.0, 1.0)) * clamp(totalFoam, 0.0, 1.15);
+              // Cratered moon stays crisp pale silver-blue without clipping into a featureless bloom blob
+              vec3 moonCol = mix(vec3(0.28, 0.38, 0.52), vec3(0.84, 0.90, 0.98), moonCrater) * moonLum;
+              vec3 outCol = moonLum > totalFoam * 0.85 ? max(moonCol, foamCol * 0.65) : foamCol + moonCol * 0.55;
+
+              gl_FragColor = vec4(outCol, 1.0);
+            }
+          `,
+          uniforms: this.waterFoamUniforms,
+          depthWrite: false,
+        });
+
+        this.waterFoamMesh = new THREE.Mesh(waterGeo, waterFoamMat);
+        this.waterFoamMesh.rotation.x = -Math.PI / 2;
+        this.waterFoamMesh.position.y = -0.03;
+        this.worldScene.add(this.waterFoamMesh);
+      }
+
+      /* --- Layer 2A: Normal-Mapped Gothic Ruins, Broken Archway, Flagstones, 8 Rocks & Ancient Tree Trunk --- */
+      buildRuinsArchRocksAndTrunk() {
+        const makeWorldMat = (opts) => {
+          const m = createV21SurfaceMaterial({
+            ...opts,
+            isCharacter: false,
+            sharedUniforms: this.sharedUniforms,
+          });
+          this.normalMappedMaterials.push(m);
+          return m;
+        };
+
+        const stoneMat = makeWorldMat({
+          color: 0x5d6a7a,
+          specular: 0xd4e6ff,
+          shininess: 22,
+          normalMap: this.normals.stone,
+          normalScale: 1.85,
+          glyphRow: 0,
+        });
+
+        const rockMat = makeWorldMat({
+          color: 0x505d6c,
+          specular: 0xd8eaff,
+          shininess: 32,
+          normalMap: this.normals.rock,
+          normalScale: 1.95,
+          glyphRow: 0,
+        });
+
+        const barkMat = makeWorldMat({
+          color: 0x5c463a,
+          specular: 0xc2d5ec,
+          shininess: 16,
+          normalMap: this.normals.bark,
+          normalScale: 1.95,
+          glyphRow: 0,
+        });
+
+        const addSolid = (mesh, parent = this.worldSolidsGroup) => {
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          parent.add(mesh);
+        };
+
+        // Fluted Gothic Pillar builder
+        const buildGothicPillar = (x, z, height, radius) => {
+          const g = new THREE.Group();
+          g.position.set(x, 0, z);
+
+          const plinth = new THREE.Mesh(new THREE.BoxGeometry(radius * 2.2, 0.62, radius * 2.2), stoneMat);
+          plinth.position.y = 0.31;
+          addSolid(plinth, g);
+
+          const baseMold = new THREE.Mesh(new THREE.CylinderGeometry(radius * 1.12, radius * 1.24, 0.38, 12), stoneMat);
+          baseMold.position.y = 0.80;
+          addSolid(baseMold, g);
+
+          const shaftGeo = new THREE.CylinderGeometry(radius * 0.84, radius * 0.94, height - 1.1, 16, 6);
+          const pos = shaftGeo.attributes.position;
+          for (let i = 0; i < pos.count; i++) {
+            const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+            const ang = Math.atan2(vz, vx);
+            const flute = 1.0 + Math.cos(ang * 8.0) * 0.065;
+            const topT = (vy + (height - 1.1) * 0.5) / (height - 1.1);
+            const chip = topT > 0.86 ? Math.sin(ang * 3.0 + x) * 0.24 : 0;
+            pos.setXYZ(i, vx * flute, vy + chip, vz * flute);
+          }
+          shaftGeo.computeVertexNormals();
+          const shaft = new THREE.Mesh(shaftGeo, stoneMat);
+          shaft.position.y = 0.95 + (height - 1.1) * 0.5;
+          addSolid(shaft, g);
+
+          // Capital collar
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(radius * 1.95, 0.38, radius * 1.95), stoneMat);
+          cap.position.y = height - 0.15;
+          addSolid(cap, g);
+
+          this.worldSolidsGroup.add(g);
+        };
+
+        // Two gothic pillars + broken arch ribs spanning between (-5.2, -3.8) and (-1.4, -5.2)
+        buildGothicPillar(-5.2, -3.8, 5.8, 0.94);
+        buildGothicPillar(-1.4, -5.2, 5.4, 0.90);
+
+        const archGroup = new THREE.Group();
+        const ax = (-5.2 + -1.4) * 0.5;
+        const az = (-3.8 + -5.2) * 0.5;
+        archGroup.position.set(ax, 5.25, az);
+        archGroup.rotation.y = Math.atan2(-5.2 - -3.8, -1.4 - -5.2) * -1;
+        // Left & right broken gothic arch springers (gap in the collapsed keystone center!)
+        const leftArch = new THREE.Mesh(new THREE.TorusGeometry(2.05, 0.36, 8, 12, Math.PI * 0.36), stoneMat);
+        leftArch.rotation.z = Math.PI * 0.64;
+        addSolid(leftArch, archGroup);
+        const rightArch = new THREE.Mesh(new THREE.TorusGeometry(2.05, 0.36, 8, 12, Math.PI * 0.32), stoneMat);
+        rightArch.rotation.z = 0.02;
+        addSolid(rightArch, archGroup);
+        this.worldSolidsGroup.add(archGroup);
+
+        // Crumbling mossy ruin blocks & low broken wall
+        const buildRuinBlock = (x, z, w, h, d, rotY) => {
+          const geo = new THREE.BoxGeometry(w, h, d, 3, 3, 2);
+          const pos = geo.attributes.position;
+          for (let i = 0; i < pos.count; i++) {
+            const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+            const n = Math.sin(vx * 2.2 + vy * 1.9 + x) * 0.08;
+            pos.setXYZ(i, vx + n, vy + (vy > 0.3 ? Math.cos(vx * 1.7 + z) * 0.18 : 0), vz + n * 0.6);
+          }
+          geo.computeVertexNormals();
+          const m = new THREE.Mesh(geo, stoneMat);
+          m.position.set(x, h * 0.5, z);
+          m.rotation.y = rotY;
+          addSolid(m);
+        };
+
+        buildRuinBlock(-5.0,  2.1, 2.0, 1.9, 0.95, -0.34);
+        buildRuinBlock(-0.9,  1.4, 1.7, 1.6, 0.85,  0.42);
+        buildRuinBlock(-7.4, -0.4, 2.4, 2.5, 0.95,  1.22);
+
+        // Mossy normal-mapped flagstones embedded lightly into the ruin courtyard
+        const flagCoords = [
+          [-3.4, -3.5, 1.5, 1.2, 0.12],
+          [-2.6, -2.0, 1.3, 1.0, -0.22],
+          [-4.2, -1.6, 1.2, 1.1, 0.35],
+          [-1.7, -3.1, 1.4, 1.1, 0.08],
+        ];
+        for (const [fx, fz, fw, fd, frot] of flagCoords) {
+          const slab = new THREE.Mesh(new THREE.BoxGeometry(fw, 0.12, fd), stoneMat);
+          slab.position.set(fx, 0.03, fz);
+          slab.rotation.y = frot;
+          addSolid(slab);
+        }
+
+        // 8 Normal-Mapped River Rocks
+        for (let i = 0; i < RIVER_ROCKS.length; i++) {
+          const rk = RIVER_ROCKS[i];
+          const geo = new THREE.DodecahedronGeometry(rk.r, 2);
+          const pos = geo.attributes.position;
+          for (let k = 0; k < pos.count; k++) {
+            const vx = pos.getX(k), vy = pos.getY(k), vz = pos.getZ(k);
+            const j = 0.85 + 0.28 * Math.sin(vx * 3.1 + i * 2.1) * Math.cos(vz * 2.7 - i);
+            pos.setXYZ(k, vx * j, vy * (rk.h / rk.r) * j, vz * j);
+          }
+          geo.computeVertexNormals();
+          const rock = new THREE.Mesh(geo, rockMat);
+          rock.position.set(rk.x, rk.h * 0.22 - 0.08, rk.z);
+          rock.rotation.set(i * 0.4, i * 1.2, i * 0.3);
+          addSolid(rock);
+        }
+
+        // Monumental Gnarled Ancient Tree Trunk on northern bank (2.2, -6.4)
+        const treeG = new THREE.Group();
+        treeG.position.set(2.2, 0, -6.4);
+
+        const trunkGeo = new THREE.CylinderGeometry(0.56, 1.16, 4.9, 14, 8);
+        const tp = trunkGeo.attributes.position;
+        for (let i = 0; i < tp.count; i++) {
+          const vx = tp.getX(i), vy = tp.getY(i), vz = tp.getZ(i);
+          const ang = Math.atan2(vz, vx);
+          const t = (vy + 2.45) / 4.9;
+          const rootFlare = t < 0.28 ? 1.0 + (0.28 - t) * 1.75 * (0.5 + 0.5 * Math.cos(ang * 5.0)) : 1.0;
+          const twist = Math.sin(t * 3.1) * 0.28;
+          tp.setXYZ(i, vx * rootFlare + twist, vy, vz * rootFlare + Math.cos(t * 2.6) * 0.16);
+        }
+        trunkGeo.computeVertexNormals();
+        const trunk = new THREE.Mesh(trunkGeo, barkMat);
+        trunk.position.y = 2.4;
+        addSolid(trunk, treeG);
+
+        // Spreading gnarled boughs
+        const bAngles = [0.25, 1.75, 3.35, 4.85];
+        for (const ang of bAngles) {
+          const bough = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.36, 3.0, 8), barkMat);
+          bough.position.set(Math.cos(ang) * 1.25, 4.35, Math.sin(ang) * 1.25);
+          bough.rotation.z = -Math.cos(ang) * 0.88;
+          bough.rotation.x = Math.sin(ang) * 0.88;
+          addSolid(bough, treeG);
+        }
+        this.worldSolidsGroup.add(treeG);
+      }
+
+      /* --- Layer 3: Articulated Glossy Dark-Steel Knight (2x Fine Entity-Locked ASCII) --- */
+      buildKnightRig() {
+        const armorMat = createV21SurfaceMaterial({
+          color: 0x4d5b70,
+          specular: 0xffffff,
+          shininess: 34,
+          normalMap: this.normals.armor,
+          normalScale: 1.15,
+          isCharacter: true,
+          glyphRow: 1,
+          doubleSide: true,
+          sharedUniforms: this.sharedUniforms,
+        });
+        this.normalMappedMaterials.push(armorMat);
+
+        const cloakMat = createV21SurfaceMaterial({
+          color: 0x222a38,
+          specular: 0x9ab4d6,
+          shininess: 18,
+          normalMap: this.normals.armor,
+          normalScale: 0.75,
+          isCharacter: true,
+          glyphRow: 1,
+          doubleSide: true,
+          sharedUniforms: this.sharedUniforms,
+        });
+        this.normalMappedMaterials.push(cloakMat);
+
+        const bladeMat = createV21SurfaceMaterial({
+          color: 0xd8e6fa,
+          specular: 0xffffff,
+          shininess: 92,
+          isCharacter: true,
+          glyphRow: 1,
+          doubleSide: true,
+          sharedUniforms: this.sharedUniforms,
+        });
+
+        const lanternMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(1.45, 0.84, 0.26),
+          side: THREE.DoubleSide,
+        });
+
+        const root = new THREE.Group();
+        this.charGroup = root;
+        this.charScene.add(root);
+
+        const hips = new THREE.Group();
+        hips.position.y = 0.94;
+        root.add(hips);
+
+        hips.add(new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.16, 0.16, 12), armorMat));
+
+        const lantern = new THREE.Mesh(new THREE.OctahedronGeometry(0.06, 1), lanternMat);
+        lantern.position.set(-0.22, -0.02, 0.10);
+        hips.add(lantern);
+
+        const makeLeg = (side) => {
+          const hip = new THREE.Group();
+          hip.position.set(side * 0.145, -0.05, 0);
+          hips.add(hip);
+
+          const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.078, 0.30, 8, 10), armorMat);
+          thigh.position.y = -0.20;
+          hip.add(thigh);
+
+          const knee = new THREE.Group();
+          knee.position.y = -0.42;
+          hip.add(knee);
+
+          const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.30, 8, 10), armorMat);
+          shin.position.y = -0.20;
+          knee.add(shin);
+
+          const boot = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.10, 0.23), armorMat);
+          boot.position.set(0, -0.41, 0.04);
+          knee.add(boot);
+          return { hip, knee };
+        };
+        const leftLeg = makeLeg(-1);
+        const rightLeg = makeLeg(1);
+
+        const torso = new THREE.Group();
+        torso.position.y = 0.08;
+        hips.add(torso);
+
+        const cuirass = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.165, 0.48, 14), armorMat);
+        cuirass.position.y = 0.25;
+        cuirass.scale.set(1.0, 1.0, 0.74);
+        torso.add(cuirass);
+
+        for (const side of [-1, 1]) {
+          const pauldron = new THREE.Mesh(
+            new THREE.SphereGeometry(0.16, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.65),
+            armorMat
+          );
+          pauldron.position.set(side * 0.28, 0.46, 0);
+          pauldron.rotation.z = -side * 0.32;
+          torso.add(pauldron);
+        }
+
+        const head = new THREE.Group();
+        head.position.y = 0.56;
+        torso.add(head);
+
+        const helm = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 12), armorMat);
+        helm.position.y = 0.18;
+        head.add(helm);
+
+        const hoodPeak = new THREE.Mesh(new THREE.ConeGeometry(0.155, 0.34, 12), armorMat);
+        hoodPeak.position.set(0, 0.34, -0.05);
+        hoodPeak.rotation.x = -0.26;
+        head.add(hoodPeak);
+
+        const cape = new THREE.Group();
+        cape.position.set(0, 0.46, -0.15);
+        torso.add(cape);
+        const capeMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.56, 1.05, 4, 8), cloakMat);
+        capeMesh.position.set(0, -0.52, -0.03);
+        cape.add(capeMesh);
+
+        const makeArm = (side) => {
+          const shoulder = new THREE.Group();
+          shoulder.position.set(side * 0.29, 0.42, 0);
+          torso.add(shoulder);
+
+          const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.06, 0.23, 6, 8), cloakMat);
+          upper.position.y = -0.15;
+          shoulder.add(upper);
+
+          const elbow = new THREE.Group();
+          elbow.position.y = -0.30;
+          shoulder.add(elbow);
+
+          const fore = new THREE.Mesh(new THREE.CapsuleGeometry(0.054, 0.22, 6, 8), armorMat);
+          fore.position.y = -0.14;
+          elbow.add(fore);
+          return { shoulder, elbow };
+        };
+
+        const leftArm = makeArm(-1);
+        const rightArm = makeArm(1);
+
+        // Gleaming knight blade mounted cleanly in right hand
+        const swordGroup = new THREE.Group();
+        swordGroup.position.set(0, -0.26, 0.04);
+        swordGroup.rotation.set(Math.PI * 0.42, 0, -0.12);
+        rightArm.elbow.add(swordGroup);
+
+        const hilt = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.024, 0.28, 8), cloakMat);
+        swordGroup.add(hilt);
+
+        const guard = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.24), armorMat);
+        guard.position.y = 0.16;
+        swordGroup.add(guard);
+
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.025, 1.24, 0.078), bladeMat);
+        blade.position.y = 0.79;
+        swordGroup.add(blade);
+
+        const tip = new THREE.Mesh(new THREE.ConeGeometry(0.052, 0.20, 4), bladeMat);
+        tip.rotation.y = Math.PI / 4;
+        tip.scale.set(0.35, 1.0, 1.0);
+        tip.position.y = 1.50;
+        swordGroup.add(tip);
+
+        this.knightRig = {
+          hips,
+          torso,
+          head,
+          cape,
+          leftLeg,
+          rightLeg,
+          leftArm,
+          rightArm,
+        };
+      }
+
+      /* --- Layer 5: Tightly Packed Ultra-Dense Typographic Grass + Flowers + Tree Canopy --- */
+      buildFineTypographicGrassAndTreeCanopy() {
+        const casterUniforms = WORLD_CASTERS.map((s) => new THREE.Vector4(s.x, s.z, s.r, s.h));
+
+        // 1. 52,000 Tightly Packed Monospace Typographic Grass Blades (\ | / ' ,)
+        //    grassPacking slider (0.5 -> 2.5) smoothly scales active rendered density & overlap!
+        const maxGrassCount = 52000;
+        const grassGeo = new THREE.InstancedBufferGeometry();
+        const baseQuad = new THREE.PlaneGeometry(0.23, 0.38);
+        baseQuad.translate(0, 0.18, 0);
+        grassGeo.index = baseQuad.index;
+        grassGeo.attributes.position = baseQuad.attributes.position;
+        grassGeo.attributes.uv = baseQuad.attributes.uv;
+
+        const offsets = new Float32Array(maxGrassCount * 3);
+        const scales = new Float32Array(maxGrassCount);
+        const phases = new Float32Array(maxGrassCount);
+        const varieties = new Float32Array(maxGrassCount);
+
+        let placed = 0;
+        let seed = 2026;
+        const rand = () => {
+          seed = (seed * 16807) % 2147483647;
+          return (seed - 1) / 2147483646;
+        };
+
+        let guard = 0;
+        while (placed < maxGrassCount && guard < maxGrassCount * 4) {
+          guard++;
+          const gx = (rand() - 0.5) * 25.5;
+          const gz = (rand() - 0.5) * 25.5;
+
+          if (riverSDF(gx, gz) < 0.18) continue;
+
+          // Keep a subtle natural footpath while leaving meadow borders tightly woven
+          const tr = trailFactor(gx, gz);
+          if (tr > 0.62 && rand() < 0.78) continue;
+
+          let blocked = false;
+          for (let i = 0; i < WORLD_CASTERS.length; i++) {
+            const c = WORLD_CASTERS[i];
+            if (Math.hypot(gx - c.x, gz - c.z) < c.r * 1.04) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+
+          offsets[placed * 3 + 0] = gx;
+          offsets[placed * 3 + 1] = 0.0;
+          offsets[placed * 3 + 2] = gz;
+          scales[placed] = 0.74 + rand() * 0.54;
+          phases[placed] = rand() * Math.PI * 2;
+          varieties[placed] = rand();
+          placed++;
+        }
+
+        grassGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(offsets, 3));
+        grassGeo.setAttribute('aScale', new THREE.InstancedBufferAttribute(scales, 1));
+        grassGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
+        grassGeo.setAttribute('aVariety', new THREE.InstancedBufferAttribute(varieties, 1));
+        this.maxGrassPlaced = placed;
+        grassGeo.instanceCount = Math.floor(placed * Math.min(1, this.cfg.grassPacking / 2.5));
+
+        this.grassUniforms = {
+          uGlyphTex: { value: this.foliageAtlas.texture },
+          uGlyphCount: { value: this.foliageAtlas.count },
+          uTime: this.sharedUniforms.uTime,
+          uWindSpeed: { value: this.cfg.windSpeed },
+          uGrassFineness: { value: this.cfg.grassFineness },
+          uGrassPacking: { value: this.cfg.grassPacking },
+          uGrassBaseColor: { value: new THREE.Color(this.cfg.grassBaseColor) },
+          uGrassTipColor: { value: new THREE.Color(this.cfg.grassTipColor) },
+          uOverallLightColor: this.sharedUniforms.uOverallLightColor,
+          uAmbientTintColor: this.sharedUniforms.uAmbientTintColor,
+          uKeyLightDir: this.sharedUniforms.uKeyLightDir,
+          uPlayerPos: this.sharedUniforms.uPlayerPos,
+          uPlayerAuraRadius: this.sharedUniforms.uPlayerAuraRadius,
+          uPlayerAuraIntensity: this.sharedUniforms.uPlayerAuraIntensity,
+          uLocalShadowLift: this.sharedUniforms.uLocalShadowLift,
+          uCasters: { value: casterUniforms },
+        };
+
+        const grassMat = new THREE.ShaderMaterial({
+          vertexShader: `
+            attribute vec3 aOffset;
+            attribute float aScale;
+            attribute float aPhase;
+            attribute float aVariety;
+
+            uniform float uTime;
+            uniform float uWindSpeed;
+            uniform float uGrassFineness;
+            uniform float uGrassPacking;
+            uniform vec3 uGrassBaseColor;
+            uniform vec3 uGrassTipColor;
+            uniform vec3 uOverallLightColor;
+            uniform vec3 uAmbientTintColor;
+            uniform vec3 uKeyLightDir;
+            uniform vec3 uPlayerPos;
+            uniform float uPlayerAuraRadius;
+            uniform float uPlayerAuraIntensity;
+            uniform float uLocalShadowLift;
+            uniform vec4 uCasters[6];
+
+            varying vec2 vUv;
+            varying float vGlyphIdx;
+            varying vec3 vColor;
+
+            void main() {
+              // Undulating 2D wind wave cleanly flips typographic grass characters between \, |, / (and short ' , shoots)
+              float wave = sin(aOffset.x * 0.42 + aOffset.z * 0.28 - uTime * 2.2 * uWindSpeed)
+                         + 0.42 * sin(aOffset.x * 0.92 - aOffset.z * 0.65 - uTime * 3.0 * uWindSpeed + aPhase);
+              float tilt = clamp(wave * 0.56, -1.0, 1.0);
+
+              if (aVariety > 0.87) {
+                vGlyphIdx = tilt < 0.0 ? 3.0 : 4.0; // crisp micro shoots ' and ,
+              } else {
+                vGlyphIdx = tilt < -0.22 ? 0.0 : (tilt > 0.22 ? 2.0 : 1.0); // \, |, /
+              }
+              vUv = uv;
+
+              // Analytical cast shadows from ruins & tree canopy along primary directional light
+              vec2 sunXZ = normalize(uKeyLightDir.xz + vec2(0.0001));
+              float shadowFactor = 1.0;
+              for (int i = 0; i < 6; i++) {
+                vec4 c = uCasters[i];
+                vec2 toBlade = aOffset.xz - c.xy;
+                float along = dot(toBlade, -sunXZ);
+                float perp = abs(dot(toBlade, vec2(sunXZ.y, -sunXZ.x)));
+                float sLen = c.w * 1.15;
+                float sRad = c.z * (i == 2 ? 2.45 : 1.15);
+                if (along > -sRad * 0.4 && along < sLen) {
+                  float wf = 1.0 - smoothstep(sRad * 0.55, sRad * 1.15, perp);
+                  float lf = smoothstep(-sRad * 0.3, sRad * 0.4, along) * (1.0 - smoothstep(sLen * 0.65, sLen, along));
+                  shadowFactor *= (1.0 - wf * lf * 0.80);
+                }
+              }
+
+              // Player local aura lifts shadowed grass cleanly without shifting cast shadows
+              float distP = length(aOffset.xz - uPlayerPos.xz);
+              float pAura = 1.0 - smoothstep(0.45, max(1.3, uPlayerAuraRadius), distP);
+              pAura *= pAura;
+              float liftedShadow = mix(shadowFactor, 1.0, pAura * uLocalShadowLift * 0.82);
+
+              // Subtle parting right around knight boots
+              float pushMask = 1.0 - smoothstep(0.12, 0.88, distP);
+              vec2 pushXZ = normalize(aOffset.xz - uPlayerPos.xz + vec2(0.001)) * pushMask * 0.24 * uv.y;
+
+              // Tightly woven screen-aligned typographic blade scaling
+              float packWidth = mix(0.94, 1.14, clamp((uGrassPacking - 0.5) / 2.0, 0.0, 1.0));
+              float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
+              vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+              vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+              vec3 worldPos = aOffset + camRight * (position.x * fineScale) + camUp * (position.y * fineScale);
+              worldPos.xz += pushXZ;
+
+              // Root-to-tip grass palette tinted by overall scene light & ambient shadow fill
+              vec3 lightMul = mix(vec3(1.0), uOverallLightColor, 0.58);
+              vec3 ambShadow = mix(uGrassBaseColor, uAmbientTintColor * 0.45, 0.28);
+              vec3 rootCol = ambShadow * (0.72 + 0.28 * liftedShadow);
+              vec3 tipCol  = uGrassTipColor * lightMul * (0.45 + 0.72 * liftedShadow);
+
+              float waveSheen = smoothstep(0.15, 0.92, tilt * 0.5 + 0.5) * 0.22 * liftedShadow;
+              float glyphVar = 0.84 + 0.32 * aVariety;
+              vec3 ink = mix(rootCol, tipCol, clamp(uv.y * 0.85 + 0.15, 0.0, 1.0)) * glyphVar;
+              ink += uOverallLightColor * (waveSheen * 0.20 + pAura * uPlayerAuraIntensity * 0.16);
+              vColor = ink;
+
+              gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+            }
+          `,
+          fragmentShader: `
+            precision highp float;
+            uniform sampler2D uGlyphTex;
+            uniform float uGlyphCount;
+            varying vec2 vUv;
+            varying float vGlyphIdx;
+            varying vec3 vColor;
+
+            void main() {
+              vec2 atlasUv = vec2((vGlyphIdx + vUv.x) / uGlyphCount, vUv.y);
+              float a = texture2D(uGlyphTex, atlasUv).a;
+              if (a < 0.44) discard;
+              gl_FragColor = vec4(vColor, 1.0);
+            }
+          `,
+          uniforms: this.grassUniforms,
+          transparent: false,
+          depthTest: true,
+          depthWrite: false,
+        });
+
+        this.grassMesh = new THREE.Mesh(grassGeo, grassMat);
+        this.grassMesh.frustumCulled = false;
+        this.grassScene.add(this.grassMesh);
+
+        // 2. 1,600 Crisp Monospace Wildflowers & Dewdrops (o, *, ·) — live Primary (85%) & Accent (15%) pickers
+        const flowerCount = 1600;
+        const flowerGeo = new THREE.InstancedBufferGeometry();
+        const fQuad = new THREE.PlaneGeometry(0.19, 0.22);
+        fQuad.translate(0, 0.22, 0);
+        flowerGeo.index = fQuad.index;
+        flowerGeo.attributes.position = fQuad.attributes.position;
+        flowerGeo.attributes.uv = fQuad.attributes.uv;
+
+        const fOffsets = new Float32Array(flowerCount * 3);
+        const fGlyph = new Float32Array(flowerCount);
+        const fAccent = new Float32Array(flowerCount);
+        const fBright = new Float32Array(flowerCount);
+
+        let fPlaced = 0, fGuard = 0;
+        while (fPlaced < flowerCount && fGuard < flowerCount * 4) {
+          fGuard++;
+          const fx = (rand() - 0.5) * 25.0;
+          const fz = (rand() - 0.5) * 25.0;
+          if (riverSDF(fx, fz) < 0.38 || trailFactor(fx, fz) > 0.68) continue;
+
+          fOffsets[fPlaced * 3 + 0] = fx;
+          fOffsets[fPlaced * 3 + 1] = 0.03;
+          fOffsets[fPlaced * 3 + 2] = fz;
+
+          const rt = rand();
+          fGlyph[fPlaced] = rt < 0.36 ? 5.0 : (rt < 0.72 ? 6.0 : 7.0); // o, *, ·
+          fAccent[fPlaced] = rand() < 0.15 ? 1.0 : 0.0;
+          fBright[fPlaced] = 0.84 + rand() * 0.42;
+          fPlaced++;
+        }
+
+        flowerGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(fOffsets, 3));
+        flowerGeo.setAttribute('aGlyph', new THREE.InstancedBufferAttribute(fGlyph, 1));
+        flowerGeo.setAttribute('aIsAccent', new THREE.InstancedBufferAttribute(fAccent, 1));
+        flowerGeo.setAttribute('aBright', new THREE.InstancedBufferAttribute(fBright, 1));
+        flowerGeo.instanceCount = fPlaced;
+
+        this.flowerUniforms = {
+          uGlyphTex: { value: this.foliageAtlas.texture },
+          uGlyphCount: { value: this.foliageAtlas.count },
+          uTime: this.sharedUniforms.uTime,
+          uWindSpeed: this.grassUniforms.uWindSpeed,
+          uGrassFineness: this.grassUniforms.uGrassFineness,
+          uFlowerColor: { value: new THREE.Color(this.cfg.flowerColor) },
+          uFlowerAccentColor: { value: new THREE.Color(this.cfg.flowerAccentColor) },
+        };
+
+        const flowerMat = new THREE.ShaderMaterial({
+          vertexShader: `
+            attribute vec3 aOffset;
+            attribute float aGlyph;
+            attribute float aIsAccent;
+            attribute float aBright;
+
+            uniform float uTime;
+            uniform float uWindSpeed;
+            uniform float uGrassFineness;
+            uniform vec3 uFlowerColor;
+            uniform vec3 uFlowerAccentColor;
+
+            varying vec2 vUv;
+            varying float vGlyph;
+            varying vec3 vCol;
+
+            void main() {
+              vUv = uv;
+              vGlyph = aGlyph;
+              float sway = sin(aOffset.x * 0.52 + uTime * 2.1 * uWindSpeed) * 0.06;
+              float tw = 0.80 + 0.28 * sin(aOffset.x * 3.7 + aOffset.z * 2.9 + uTime * 2.3);
+              vec3 baseCol = mix(uFlowerColor, uFlowerAccentColor, aIsAccent);
+              vCol = baseCol * aBright * tw;
+              float sc = 1.15 / max(0.6, uGrassFineness);
+              vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+              vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+              vec3 wp = aOffset + camRight * (position.x * sc + sway) + camUp * (position.y * sc);
+              gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+            }
+          `,
+          fragmentShader: `
+            precision highp float;
+            uniform sampler2D uGlyphTex;
+            uniform float uGlyphCount;
+            varying vec2 vUv;
+            varying float vGlyph;
+            varying vec3 vCol;
+            void main() {
+              vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
+              float a = texture2D(uGlyphTex, atlasUv).a;
+              if (a < 0.42) discard;
+              gl_FragColor = vec4(vCol, 1.0);
+            }
+          `,
+          uniforms: this.flowerUniforms,
+          transparent: false,
+          depthTest: true,
+          depthWrite: false,
+        });
+
+        this.flowerMesh = new THREE.Mesh(flowerGeo, flowerMat);
+        this.flowerMesh.frustumCulled = false;
+        this.grassScene.add(this.flowerMesh);
+
+        // 3. Monumental Tree Layered Typographic Foliage (\ | / o) + Overall Light Rim Contour
+        const canopyCount = 820;
+        const canopyGeo = new THREE.InstancedBufferGeometry();
+        const cQuad = new THREE.PlaneGeometry(0.46, 0.56);
+        canopyGeo.index = cQuad.index;
+        canopyGeo.attributes.position = cQuad.attributes.position;
+        canopyGeo.attributes.uv = cQuad.attributes.uv;
+
+        const cPos = new Float32Array(canopyCount * 3);
+        const cNorm = new Float32Array(canopyCount * 3);
+        const cGlyph = new Float32Array(canopyCount);
+        const cPhase = new Float32Array(canopyCount);
+
+        const lobes = [
+          { x: 2.2, y: 5.5, z: -6.4, rx: 3.0, ry: 1.8, rz: 2.9 },
+          { x: 0.2, y: 4.7, z: -7.2, rx: 2.1, ry: 1.35, rz: 2.0 },
+          { x: 4.1, y: 4.8, z: -5.4, rx: 2.1, ry: 1.35, rz: 2.0 },
+          { x: 1.6, y: 4.5, z: -4.6, rx: 1.9, ry: 1.25, rz: 1.9 },
+        ];
+
+        for (let i = 0; i < canopyCount; i++) {
+          const lobe = lobes[i % lobes.length];
+          const theta = rand() * Math.PI * 2;
+          const phi = Math.acos(1.0 - rand() * 1.15);
+          const shell = 0.72 + rand() * 0.34;
+          const nx = Math.sin(phi) * Math.cos(theta);
+          const ny = Math.cos(phi);
+          const nz = Math.sin(phi) * Math.sin(theta);
+
+          cPos[i * 3 + 0] = lobe.x + nx * lobe.rx * shell;
+          cPos[i * 3 + 1] = lobe.y + ny * lobe.ry * shell;
+          cPos[i * 3 + 2] = lobe.z + nz * lobe.rz * shell;
+
+          const nLen = Math.hypot(nx, ny, nz) || 1;
+          cNorm[i * 3 + 0] = nx / nLen;
+          cNorm[i * 3 + 1] = ny / nLen;
+          cNorm[i * 3 + 2] = nz / nLen;
+
+          const gp = rand();
+          cGlyph[i] = gp < 0.30 ? 0.0 : (gp < 0.56 ? 1.0 : (gp < 0.84 ? 2.0 : 5.0)); // \, |, /, o
+          cPhase[i] = rand() * Math.PI * 2;
+        }
+
+        canopyGeo.setAttribute('aPos', new THREE.InstancedBufferAttribute(cPos, 3));
+        canopyGeo.setAttribute('aNorm', new THREE.InstancedBufferAttribute(cNorm, 3));
+        canopyGeo.setAttribute('aGlyph', new THREE.InstancedBufferAttribute(cGlyph, 1));
+        canopyGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(cPhase, 1));
+        canopyGeo.instanceCount = canopyCount;
+
+        this.treeCanopyUniforms = {
+          uGlyphTex: { value: this.foliageAtlas.texture },
+          uGlyphCount: { value: this.foliageAtlas.count },
+          uTime: this.sharedUniforms.uTime,
+          uWindSpeed: this.grassUniforms.uWindSpeed,
+          uKeyLightDir: this.sharedUniforms.uKeyLightDir,
+          uOverallLightColor: this.sharedUniforms.uOverallLightColor,
+          uAmbientTintColor: this.sharedUniforms.uAmbientTintColor,
+          uGrassBaseColor: this.grassUniforms.uGrassBaseColor,
+          uGrassTipColor: this.grassUniforms.uGrassTipColor,
+          uSilverContour: { value: this.cfg.silverTreeContour },
+        };
+
+        const canopyMat = new THREE.ShaderMaterial({
+          vertexShader: `
+            attribute vec3 aPos;
+            attribute vec3 aNorm;
+            attribute float aGlyph;
+            attribute float aPhase;
+
+            uniform float uTime;
+            uniform float uWindSpeed;
+            uniform vec3 uKeyLightDir;
+            uniform vec3 uOverallLightColor;
+            uniform vec3 uAmbientTintColor;
+            uniform vec3 uGrassBaseColor;
+            uniform vec3 uGrassTipColor;
+            uniform float uSilverContour;
+
+            varying vec2 vUv;
+            varying float vGlyph;
+            varying vec3 vColor;
+
+            void main() {
+              vUv = uv;
+              vGlyph = aGlyph;
+
+              float sway = sin(aPos.x * 0.6 + uTime * 1.9 * uWindSpeed + aPhase) * 0.14;
+              vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+              vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+              vec3 wp = aPos + camRight * (position.x + sway) + camUp * position.y;
+
+              vec3 N = normalize(aNorm);
+              vec3 L = normalize(uKeyLightDir);
+              vec3 V = normalize(cameraPosition - aPos);
+
+              float NdotL = max(dot(N, L), 0.0);
+              float rim = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 1.55);
+              float silverEdge = smoothstep(0.30, 0.80, NdotL) * (0.48 + 0.98 * rim) * uSilverContour;
+
+              vec3 shadowLeaf = mix(uGrassBaseColor * 0.55, uAmbientTintColor * 0.25, 0.35);
+              vec3 midLeaf    = uGrassTipColor * 0.58;
+              vec3 rimLight   = uOverallLightColor * 1.08;
+
+              vColor = mix(shadowLeaf, midLeaf, NdotL * 0.72) + rimLight * silverEdge * 0.85;
+              gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+            }
+          `,
+          fragmentShader: `
+            precision highp float;
+            uniform sampler2D uGlyphTex;
+            uniform float uGlyphCount;
+            varying vec2 vUv;
+            varying float vGlyph;
+            varying vec3 vColor;
+            void main() {
+              vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
+              float a = texture2D(uGlyphTex, atlasUv).a;
+              if (a < 0.36) discard;
+              gl_FragColor = vec4(vColor, 1.0);
+            }
+          `,
+          uniforms: this.treeCanopyUniforms,
+          transparent: false,
+          depthTest: true,
+          depthWrite: false,
+        });
+
+        this.canopyMesh = new THREE.Mesh(canopyGeo, canopyMat);
+        this.canopyMesh.frustumCulled = false;
+        this.treeCanopyScene.add(this.canopyMesh);
+      }
+
+      /* --- Layer 6: Multi-Layered Ground Fog (Fed into Ultra-Fine Micro-ASCII Fog Pass) --- */
+      buildMicroAsciiFogMesh() {
+        this.fogUniforms = {
+          uTime: this.sharedUniforms.uTime,
+          uWindSpeed: this.grassUniforms.uWindSpeed,
+          uFogOpacity: { value: this.cfg.fogOpacity },
+          uPlayerPos: this.sharedUniforms.uPlayerPos,
+          uOverallLightColor: this.sharedUniforms.uOverallLightColor,
+          uAmbientTintColor: this.sharedUniforms.uAmbientTintColor,
+        };
+
+        const fogMat = new THREE.ShaderMaterial({
+          vertexShader: `
+            varying vec3 vWPos;
+            void main() {
+              vec4 wp = modelMatrix * vec4(position, 1.0);
+              vWPos = wp.xyz;
+              gl_Position = projectionMatrix * viewMatrix * wp;
+            }
+          `,
+          fragmentShader: `
+            precision highp float;
+            varying vec3 vWPos;
+            uniform float uTime;
+            uniform float uWindSpeed;
+            uniform float uFogOpacity;
+            uniform vec3 uPlayerPos;
+            uniform vec3 uOverallLightColor;
+            uniform vec3 uAmbientTintColor;
+
+            float fHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+            float fNoise(vec2 p) {
+              vec2 i = floor(p), f = fract(p);
+              f = f * f * (3.0 - 2.0 * f);
+              return mix(mix(fHash(i), fHash(i + vec2(1.0, 0.0)), f.x), mix(fHash(i + vec2(0.0, 1.0)), fHash(i + vec2(1.0, 1.0)), f.x), f.y);
+            }
+            float fFbm(vec2 p) {
+              float v = 0.0, a = 0.5;
+              for (int i = 0; i < 4; i++) {
+                v += a * fNoise(p);
+                p *= 2.03;
+                a *= 0.5;
+              }
+              return v;
+            }
+
+            void main() {
+              if (uFogOpacity <= 0.005) discard;
+              float t = uTime * 0.24 * max(0.22, uWindSpeed);
+
+              vec2 p1 = vWPos.xz * 0.16 + vec2(t, -t * 0.48);
+              vec2 warp = vec2(fFbm(p1 + vec2(3.1, 1.7)), fFbm(p1 + vec2(-2.4, 4.3)));
+              float ribbon = fFbm(vWPos.xz * 0.21 + warp * 1.48 - vec2(t * 1.25, t * 0.35));
+
+              float edgeFade = 1.0 - smoothstep(9.5, 15.5, length(vWPos.xz));
+              float playerPart = smoothstep(0.55, 2.2, length(vWPos.xz - uPlayerPos.xz));
+
+              float density = smoothstep(0.40, 0.78, ribbon) * edgeFade * (0.42 + 0.58 * playerPart);
+              float alpha = clamp(density * uFogOpacity * 0.74, 0.0, 0.85);
+              if (alpha < 0.015) discard;
+
+              vec3 lowFog = mix(vec3(0.42, 0.52, 0.62), uAmbientTintColor * 1.8 + vec3(0.18), 0.55);
+              vec3 hiFog  = mix(vec3(0.76, 0.86, 0.96), uOverallLightColor, 0.65);
+              vec3 fogCol = mix(lowFog, hiFog, density);
+              gl_FragColor = vec4(fogCol, alpha);
+            }
+          `,
+          uniforms: this.fogUniforms,
+          transparent: true,
+          depthTest: true,
+          depthWrite: false,
+        });
+
+        const fogGeo = new THREE.PlaneGeometry(32, 32);
+        const fogLow = new THREE.Mesh(fogGeo, fogMat);
+        fogLow.rotation.x = -Math.PI / 2;
+        fogLow.position.y = 0.52;
+        this.atmoScene.add(fogLow);
+
+        const fogMid = new THREE.Mesh(fogGeo, fogMat);
+        fogMid.rotation.x = -Math.PI / 2;
+        fogMid.position.y = 1.18;
+        this.atmoScene.add(fogMid);
+      }
+
+      /* --- 8-Pass Post-Processing Compositor --- */
+      initPostProcess() {
+        const linearDepth = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, depthBuffer: true };
+        const nearestDepth = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, format: THREE.RGBAFormat, depthBuffer: true };
+        const flatLinear = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, depthBuffer: false };
+
+        this.reflRT       = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.groundRT     = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.waterBaseRT  = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.worldRT      = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.worldMaskRT  = new THREE.WebGLRenderTarget(1, 1, nearestDepth);
+        this.charRT       = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.charMaskRT   = new THREE.WebGLRenderTarget(1, 1, nearestDepth);
+        this.grassRT      = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.atmoRT       = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.blackBloomA  = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+        this.blackBloomB  = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+        // compositeRT keeps a depthBuffer so the monumental tree canopy renders cleanly on top with bough occlusion!
+        this.compositeRT  = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+        this.whiteBloomA  = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+        this.whiteBloomB  = new THREE.WebGLRenderTarget(1, 1, flatLinear);
+
+        this.waterBaseUniforms.uReflTex.value = this.reflRT.texture;
+
+        this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        this.quadGeo = new THREE.PlaneGeometry(2, 2);
+
+        const fullVert = `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = vec4(position.xy, 0.0, 1.0);
+          }
+        `;
+
+        // Black Bloom Seed (world solid silhouette + knight silhouette)
+        this.blackSeedMat = new THREE.ShaderMaterial({
+          vertexShader: fullVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec2 vUv;
+            uniform sampler2D uWorldMaskTex;
+            uniform sampler2D uCharMaskTex;
+            void main() {
+              float m = max(texture2D(uWorldMaskTex, vUv).g, texture2D(uCharMaskTex, vUv).r);
+              gl_FragColor = vec4(m, m, m, 1.0);
+            }
+          `,
+          uniforms: {
+            uWorldMaskTex: { value: this.worldMaskRT.texture },
+            uCharMaskTex: { value: this.charMaskRT.texture },
+          },
+          depthTest: false,
+          depthWrite: false,
+        });
+        this.blackSeedScene = new THREE.Scene();
+        this.blackSeedScene.add(new THREE.Mesh(this.quadGeo, this.blackSeedMat));
+
+        // Separable 9-Tap Gaussian Blur (Black Bloom & Optical White Bloom)
+        this.blurMat = new THREE.ShaderMaterial({
+          vertexShader: fullVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec2 vUv;
+            uniform sampler2D uInputTex;
+            uniform vec2 uTexelSize;
+            uniform vec2 uDirection;
+            uniform float uRadius;
+            void main() {
+              vec2 stepUv = uTexelSize * uDirection * uRadius;
+              vec3 sum = texture2D(uInputTex, vUv).rgb * 0.227027;
+              sum += texture2D(uInputTex, vUv + stepUv * 1.0).rgb * 0.1945946;
+              sum += texture2D(uInputTex, vUv - stepUv * 1.0).rgb * 0.1945946;
+              sum += texture2D(uInputTex, vUv + stepUv * 2.0).rgb * 0.1216216;
+              sum += texture2D(uInputTex, vUv - stepUv * 2.0).rgb * 0.1216216;
+              sum += texture2D(uInputTex, vUv + stepUv * 3.0).rgb * 0.054054;
+              sum += texture2D(uInputTex, vUv - stepUv * 3.0).rgb * 0.054054;
+              sum += texture2D(uInputTex, vUv + stepUv * 4.0).rgb * 0.016216;
+              sum += texture2D(uInputTex, vUv - stepUv * 4.0).rgb * 0.016216;
+              gl_FragColor = vec4(sum, 1.0);
+            }
+          `,
+          uniforms: {
+            uInputTex: { value: this.blackBloomA.texture },
+            uTexelSize: { value: new THREE.Vector2(1, 1) },
+            uDirection: { value: new THREE.Vector2(1, 0) },
+            uRadius: { value: 1.95 },
+          },
+          depthTest: false,
+          depthWrite: false,
+        });
+        this.blurScene = new THREE.Scene();
+        this.blurScene.add(new THREE.Mesh(this.quadGeo, this.blurMat));
+
+        // Multi-Tier V2.1 Compositor (1x World, 2x Ground, 2x Entity-Locked Char, 3.5x Micro-ASCII Fog, Black Bloom)
+        this.compositeMat = new THREE.ShaderMaterial({
+          vertexShader: fullVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec2 vUv;
+
+            uniform sampler2D uGroundTex;
+            uniform sampler2D uWaterBaseTex;
+            uniform sampler2D uGrassTex;
+            uniform sampler2D uAtmoTex;
+            uniform sampler2D uWorldTex;
+            uniform sampler2D uWorldMaskTex;
+            uniform sampler2D uCharTex;
+            uniform sampler2D uCharMaskTex;
+            uniform sampler2D uBlackBloomTex;
+            uniform sampler2D uAtlasTex;
+
+            uniform vec2 uResolution;
+            uniform vec2 uWorldCell;
+            uniform vec2 uGroundCell;
+            uniform vec2 uWaterCell;
+            uniform vec2 uCharCell;
+            uniform vec2 uFogCell;
+            uniform vec2 uWorldGridOffset;
+            uniform vec2 uGroundGridOffset;
+            uniform vec2 uWaterGridOffset;
+            uniform vec2 uCharGridOffset;
+            uniform vec2 uFogGridOffset;
+            uniform vec2 uAtlasGrid;
+
+            uniform vec3 uGroundColor;
+            uniform float uGroundDetail;
+            uniform float uBlackPoint;
+            uniform float uBlackBloomStrength;
+            uniform float uGlyphSmoothing;
+            uniform int uWaterMode;  // 1: true-ascii, 0: hybrid smooth
+            uniform int uFogMode;    // 0: micro-ascii, 1: fine-ascii, 2: smooth
+            uniform int uDebugView;  // 0..8
+
+            const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+            vec3 tonemap(vec3 c) {
+              c = max(c, vec3(0.0));
+              c = c / (c + vec3(0.45));
+              return pow(c, vec3(1.0 / 2.2));
+            }
+
+            vec2 clampPx(vec2 px) {
+              return clamp(px / uResolution, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
+            }
+
+            float sampleGlyphRaw(float rowIdx, float colIdx, vec2 uv) {
+              vec2 safeUv = clamp(uv, vec2(0.03), vec2(0.97));
+              vec2 atlasUv = vec2(
+                (colIdx + safeUv.x) / uAtlasGrid.x,
+                1.0 - ((rowIdx + 1.0 - safeUv.y) / uAtlasGrid.y)
+              );
+              return texture2D(uAtlasTex, atlasUv).a;
+            }
+
+            // 2x2 sub-pixel MSAA integration eliminates stroke pulsing during continuous sub-pixel panning
+            float sampleGlyphAA(float rowIdx, float colIdx, vec2 cellUv, vec2 cellSize) {
+              vec2 d = 0.25 / max(cellSize, vec2(1.0));
+              float rawA = (
+                sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2(-d.x, -d.y)) +
+                sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2( d.x, -d.y)) +
+                sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2(-d.x,  d.y)) +
+                sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2( d.x,  d.y))
+              ) * 0.25;
+              float crispA = smoothstep(0.38, 0.58, rawA);
+              float smoothA = smoothstep(0.14, 0.76, rawA);
+              return mix(crispA, smoothA, clamp(uGlyphSmoothing, 0.0, 1.0));
+            }
+
+            // Narrow anti-pop transition prevents single-frame character flickers when luminance settles
+            float sampleGlyph(float rowIdx, float mappedLuma, vec2 cellUv, vec2 cellSize) {
+              float f = clamp(mappedLuma, 0.0, 1.0) * (uAtlasGrid.x - 1.0);
+              float c0 = floor(f);
+              float c1 = min(uAtlasGrid.x - 1.0, c0 + 1.0);
+              float edgeBlend = smoothstep(0.36, 0.64, fract(f)) * clamp(uGlyphSmoothing, 0.0, 1.0);
+              float a0 = sampleGlyphAA(rowIdx, c0, cellUv, cellSize);
+              if (edgeBlend < 0.005) return a0;
+              float a1 = sampleGlyphAA(rowIdx, c1, cellUv, cellSize);
+              return mix(a0, a1, edgeBlend);
+            }
+
+            void main() {
+              // ------------------------------------------------------------
+              // 1. FINE MICRO-ASCII GROUND (Row 3, groundDensity x fine, continuous world-locked)
+              // ------------------------------------------------------------
+              vec2 gShifted = gl_FragCoord.xy - uGroundGridOffset;
+              vec2 gCell = floor(gShifted / uGroundCell);
+              vec2 gCellUv = fract(gShifted / uGroundCell);
+              vec2 gBase = gCell * uGroundCell + uGroundCell * 0.5 + uGroundGridOffset;
+              vec2 gOff = uGroundCell * 0.22;
+
+              vec4 gRaw0 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
+              vec4 gRaw1 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
+              vec4 gRaw2 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
+              vec4 gRaw3 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
+              float gCov = (gRaw0.a + gRaw1.a + gRaw2.a + gRaw3.a) * 0.25;
+              vec3 gLin = (gRaw0.rgb + gRaw1.rgb + gRaw2.rgb + gRaw3.rgb) * 0.25;
+
+              vec3 groundDarkBase = pow(max(uGroundColor, vec3(0.0)), vec3(1.0 / 2.2)) * 0.45;
+              vec3 groundAsciiOut = groundDarkBase;
+              if (gCov > 0.25 && uGroundDetail > 0.01) {
+                vec3 gTn = tonemap(gLin * (1.10 + 0.52 * uGroundDetail));
+                float gL = dot(gTn, LUMA);
+                float gMapped = clamp((gL - 0.025) / max(0.32, 0.72 - uGroundDetail * 0.14), 0.0, 1.0);
+                float gAlpha = sampleGlyph(3.0, gMapped, gCellUv, uGroundCell);
+                vec3 gInk = mix(groundDarkBase * 1.55, gTn * (1.05 + 0.28 * uGroundDetail), 0.76);
+                float detailPresence = clamp(uGroundDetail * 0.95, 0.0, 1.0);
+                groundAsciiOut = mix(groundDarkBase, gInk, gAlpha * smoothstep(0.025, 0.13, gL) * detailPresence);
+              }
+
+              if (uDebugView == 2) {
+                gl_FragColor = vec4(gCov > 0.25 ? groundAsciiOut : vec3(0.01), 1.0);
+                return;
+              }
+
+              // ------------------------------------------------------------
+              // 2. TRUE ASCII RIVER (Row 2 Waves/Wakes + Row 1 Moon/Reflection) OR HYBRID SMOOTH
+              // ------------------------------------------------------------
+              vec4 waterBaseSample = texture2D(uWaterBaseTex, vUv);
+              vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.15);
+
+              vec3 waterAsciiOut = vec3(0.004, 0.010, 0.020);
+              bool isWaterAsciiCell = false;
+
+              if (uWaterMode == 1) {
+                vec2 waShifted = gl_FragCoord.xy - uWaterGridOffset;
+                vec2 waCell = floor(waShifted / uWaterCell);
+                vec2 waCellUv = fract(waShifted / uWaterCell);
+                vec2 waBase = waCell * uWaterCell + uWaterCell * 0.5 + uWaterGridOffset;
+                vec2 waOff = uWaterCell * 0.22;
+
+                vec4 wa0 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x, -waOff.y)));
+                vec4 wa1 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x, -waOff.y)));
+                vec4 wa2 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x,  waOff.y)));
+                vec4 wa3 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x,  waOff.y)));
+
+                float v0 = step(0.15, wa0.a);
+                float v1 = step(0.15, wa1.a);
+                float v2 = step(0.15, wa2.a);
+                float v3 = step(0.15, wa3.a);
+                float vSum = v0 + v1 + v2 + v3;
+
+                if (vSum >= 1.5 && waterBaseSample.a > 0.15) {
+                  isWaterAsciiCell = true;
+                  vec3 waLin = (wa0.rgb * v0 + wa1.rgb * v1 + wa2.rgb * v2 + wa3.rgb * v3) / max(vSum, 1.0);
+                  float maxAlpha = max(max(wa0.a, wa1.a), max(wa2.a, wa3.a));
+                  bool isHighDetailWater = maxAlpha > 0.85; // Cratered moon or knight reflection
+
+                  vec3 waTn = tonemap(waLin * (isHighDetailWater ? 1.32 : 1.48));
+                  float waL = dot(waTn, LUMA);
+                  vec3 waterVoidBg = vec3(0.003, 0.008, 0.016);
+                  float wBP = isHighDetailWater ? max(0.035, uBlackPoint * 0.65) : 0.030;
+
+                  if (waL >= wBP) {
+                    float wMapped = clamp((waL - wBP) / max(0.08, 0.88 - wBP), 0.0, 1.0);
+                    float wRow = isHighDetailWater ? 1.0 : 2.0;
+                    float waGlyph = sampleGlyph(wRow, wMapped, waCellUv, uWaterCell);
+                    vec3 chroma = waTn / max(max(waTn.r, max(waTn.g, waTn.b)), 0.001);
+                    vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.25 : 0.42);
+                    fg = mix(fg, vec3(0.95, 0.98, 1.0), smoothstep(0.74, 0.96, waL));
+                    fg *= mix(0.32, 1.20, pow(wMapped, 1.05));
+                    waterAsciiOut = mix(waterVoidBg, fg, waGlyph);
+                  } else {
+                    waterAsciiOut = waterVoidBg;
+                  }
+                }
+              }
+
+              vec3 baseCol = (uWaterMode == 1)
+                ? (isWaterAsciiCell ? waterAsciiOut : groundAsciiOut)
+                : (waterBaseSample.a > 0.15 ? waterSmoothCol : groundAsciiOut);
+
+              // Debug View 8: Raw 3D
+              if (uDebugView == 8) {
+                vec3 raw = waterBaseSample.a > 0.15 ? waterSmoothCol : tonemap(texture2D(uGroundTex, vUv).rgb * 1.25);
+                vec4 gr = texture2D(uGrassTex, vUv);
+                raw = mix(raw, gr.rgb, gr.a);
+                vec4 wm = texture2D(uWorldMaskTex, vUv);
+                vec3 wRaw = tonemap(texture2D(uWorldTex, vUv).rgb * 1.2);
+                if (wm.b > 0.2) raw = wRaw;
+                else if (dot(wRaw, LUMA) > 0.05) raw += wRaw;
+                if (texture2D(uCharMaskTex, vUv).r > 0.2) raw = tonemap(texture2D(uCharTex, vUv).rgb * 1.35);
+                vec4 at = texture2D(uAtmoTex, vUv);
+                raw = mix(raw, at.rgb, at.a * 0.7);
+                gl_FragColor = vec4(raw, 1.0);
+                return;
+              }
+
+              // ------------------------------------------------------------
+              // 3. FINE TYPOGRAPHIC GRASS & FLOWERS (\ | / ' , o * ·)
+              // ------------------------------------------------------------
+              vec4 grassSample = texture2D(uGrassTex, vUv);
+              vec3 bg = mix(baseCol, grassSample.rgb, grassSample.a);
+
+              // ------------------------------------------------------------
+              // 4. BLACK BLOOM DARK HALO (Softly darkens ground, grass & water behind solids/char)
+              // ------------------------------------------------------------
+              float blackHalo = texture2D(uBlackBloomTex, vUv).r;
+              if (uDebugView == 5) {
+                gl_FragColor = vec4(vec3(blackHalo), 1.0);
+                return;
+              }
+              float haloDarken = clamp(blackHalo * uBlackBloomStrength, 0.0, 0.94);
+              bg *= (1.0 - haloDarken);
+
+              // ------------------------------------------------------------
+              // 5. WORLD ASSETS (1x Coarse Ruins/Rocks/Trunk on Row 0 + Water Foam on Row 2, World-Locked)
+              // ------------------------------------------------------------
+              vec2 wShifted = gl_FragCoord.xy - uWorldGridOffset;
+              vec2 wCell = floor(wShifted / uWorldCell);
+              vec2 wCellUv = fract(wShifted / uWorldCell);
+              vec2 wBase = wCell * uWorldCell + uWorldCell * 0.5 + uWorldGridOffset;
+              vec2 wOff = uWorldCell * 0.22;
+
+              vec3 wSum = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x, -wOff.y))).rgb
+                        + texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x, -wOff.y))).rgb
+                        + texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x,  wOff.y))).rgb
+                        + texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x,  wOff.y))).rgb;
+              vec3 wCol = wSum * 0.25;
+
+              vec4 wMask = texture2D(uWorldMaskTex, clampPx(wBase));
+              if (wMask.b < 0.2) {
+                vec4 wm1 = texture2D(uWorldMaskTex, clampPx(wBase + vec2(wOff.x, wOff.y)));
+                vec4 wm2 = texture2D(uWorldMaskTex, clampPx(wBase - vec2(wOff.x, wOff.y)));
+                wMask = wm1.b > wm2.b ? wm1 : wm2;
+              }
+
+              bool isSolidWorld = wMask.b > 0.2;
+              bool isWaterFoam = (!isSolidWorld) && (dot(wCol, LUMA) > 0.032);
+              bool hasWorld = isSolidWorld || isWaterFoam;
+
+              vec3 worldAsciiOut = vec3(0.0);
+              if (hasWorld) {
+                vec3 wTn = tonemap(wCol * (isWaterFoam ? 1.25 : 1.18));
+                float wL = dot(wTn, LUMA);
+                // Use rich 26-glyph ramp (Row 1) for lunar craters & crisp water foam, Row 0 for stone/bark
+                float rowIdx = isWaterFoam ? 1.0 : 0.0;
+                vec3 cellBacking = isSolidWorld ? vec3(0.012, 0.015, 0.020) : bg;
+
+                if (wL >= uBlackPoint) {
+                  float mapped = clamp((wL - uBlackPoint) / max(0.05, 0.92 - uBlackPoint), 0.0, 1.0);
+                  float gAlpha = sampleGlyph(rowIdx, mapped, wCellUv, uWorldCell);
+                  vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
+                  vec3 fg = mix(wTn, chroma, 0.34);
+                  fg = mix(fg, vec3(0.96, 0.98, 1.0), smoothstep(0.75, 0.96, wL));
+                  fg *= mix(0.24, 1.18, pow(mapped, 1.12));
+                  worldAsciiOut = mix(cellBacking, fg, gAlpha);
+                } else {
+                  worldAsciiOut = cellBacking;
+                }
+              }
+
+              if (uDebugView == 1) {
+                gl_FragColor = vec4(isSolidWorld ? worldAsciiOut : vec3(0.01), 1.0);
+                return;
+              }
+
+              if (uDebugView == 7) {
+                // Dedicated Water Wake & Flow inspector
+                vec3 wf = vec3(0.012, 0.016, 0.022);
+                if (uWaterMode == 1) {
+                  if (isWaterAsciiCell) wf = waterAsciiOut * 1.25;
+                  else if (isSolidWorld) wf = worldAsciiOut * 0.35;
+                } else {
+                  if (waterBaseSample.a > 0.15) wf = waterSmoothCol * 1.45;
+                  if (isWaterFoam) wf = worldAsciiOut * 1.25;
+                  else if (isSolidWorld && waterBaseSample.a > 0.0) wf = vec3(0.18, 0.22, 0.28);
+                }
+                gl_FragColor = vec4(wf, 1.0);
+                return;
+              }
+
+              vec3 comp = hasWorld ? worldAsciiOut : bg;
+
+              // ------------------------------------------------------------
+              // 6. ENTITY-LOCKED 2x FINE CHARACTER ASCII (Row 1, Zero Oscillation!)
+              // ------------------------------------------------------------
+              vec2 cShifted = gl_FragCoord.xy - uCharGridOffset;
+              vec2 cCell = floor(cShifted / uCharCell);
+              vec2 cCellUv = fract(cShifted / uCharCell);
+              vec2 cBase = cCell * uCharCell + uCharCell * 0.5 + uCharGridOffset;
+              vec2 cOff = uCharCell * 0.22;
+
+              float cPresent = max(
+                texture2D(uCharMaskTex, clampPx(cBase)).r,
+                max(
+                  texture2D(uCharMaskTex, clampPx(cBase + vec2(cOff.x, cOff.y))).r,
+                  texture2D(uCharMaskTex, clampPx(cBase - vec2(cOff.x, cOff.y))).r
+                )
+              );
+
+              vec3 charAsciiOut = vec3(0.0);
+              if (cPresent > 0.22) {
+                vec3 cSum = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x, -cOff.y))).rgb
+                          + texture2D(uCharTex, clampPx(cBase + vec2( cOff.x, -cOff.y))).rgb
+                          + texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x,  cOff.y))).rgb
+                          + texture2D(uCharTex, clampPx(cBase + vec2( cOff.x,  cOff.y))).rgb;
+                vec3 cTn = tonemap(cSum * 0.25 * 1.40);
+                float cL = dot(cTn, LUMA);
+                vec3 inkBg = vec3(0.010, 0.012, 0.016);
+                float cBP = uBlackPoint * 0.72;
+
+                if (cL >= cBP) {
+                  float mapped = clamp((cL - cBP) / max(0.05, 0.88 - cBP), 0.0, 1.0);
+                  float gAlpha = sampleGlyph(1.0, mapped, cCellUv, uCharCell);
+                  vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
+                  vec3 fg = mix(cTn, chroma, 0.28);
+                  fg = mix(fg, vec3(1.0), smoothstep(0.68, 0.92, cL));
+                  fg *= mix(0.28, 1.24, pow(mapped, 1.06));
+                  charAsciiOut = mix(inkBg, fg, gAlpha);
+                } else {
+                  charAsciiOut = inkBg;
+                }
+                comp = charAsciiOut;
+              }
+
+              if (uDebugView == 3) {
+                gl_FragColor = vec4(cPresent > 0.22 ? charAsciiOut : vec3(0.01), 1.0);
+                return;
+              }
+
+              // ------------------------------------------------------------
+              // 7. ULTRA-FINE MICRO-ASCII DRIFTING FOG (Row 4: .:'-~+*)
+              // ------------------------------------------------------------
+              vec3 fogDebugOut = vec3(0.0);
+              if (uFogMode == 2) {
+                // Smooth unquantized mist comparison mode
+                vec4 at = texture2D(uAtmoTex, vUv);
+                float fogAtten = (1.0 - haloDarken * 0.55) * (cPresent > 0.22 ? 0.28 : 1.0);
+                comp = mix(comp, at.rgb, at.a * fogAtten);
+                fogDebugOut = at.rgb * at.a;
+              } else {
+                vec2 fShifted = gl_FragCoord.xy - uFogGridOffset;
+                vec2 fCell = floor(fShifted / uFogCell);
+                vec2 fCellUv = fract(fShifted / uFogCell);
+                vec2 fBase = fCell * uFogCell + uFogCell * 0.5 + uFogGridOffset;
+
+                vec4 at = texture2D(uAtmoTex, clampPx(fBase));
+                if (at.a > 0.025) {
+                  float fMapped = clamp(at.a * 1.25, 0.0, 1.0);
+                  float fGlyph = sampleGlyph(4.0, fMapped, fCellUv, uFogCell);
+                  float fogAtten = (1.0 - haloDarken * 0.45) * (cPresent > 0.22 ? 0.22 : 1.0);
+                  vec3 fogInk = at.rgb * (0.72 + 0.42 * fMapped);
+                  float blendAmt = clamp(at.a * fGlyph * 1.25 * fogAtten, 0.0, 0.88);
+                  comp = mix(comp, fogInk, blendAmt);
+                  fogDebugOut = fogInk * (at.a * fGlyph);
+                }
+              }
+
+              if (uDebugView == 4) {
+                gl_FragColor = vec4(fogDebugOut, 1.0);
+                return;
+              }
+
+              gl_FragColor = vec4(comp, 1.0);
+            }
+          `,
+          uniforms: {
+            uGroundTex: { value: this.groundRT.texture },
+            uWaterBaseTex: { value: this.waterBaseRT.texture },
+            uGrassTex: { value: this.grassRT.texture },
+            uAtmoTex: { value: this.atmoRT.texture },
+            uWorldTex: { value: this.worldRT.texture },
+            uWorldMaskTex: { value: this.worldMaskRT.texture },
+            uCharTex: { value: this.charRT.texture },
+            uCharMaskTex: { value: this.charMaskRT.texture },
+            uBlackBloomTex: { value: this.blackBloomA.texture },
+            uAtlasTex: { value: this.asciiAtlas.texture },
+            uResolution: { value: new THREE.Vector2(1, 1) },
+            uWorldCell: { value: new THREE.Vector2(6, 8) },
+            uGroundCell: { value: new THREE.Vector2(3, 4) },
+            uWaterCell: { value: new THREE.Vector2(3, 4) },
+            uCharCell: { value: new THREE.Vector2(3, 4) },
+            uFogCell: { value: new THREE.Vector2(2, 2) },
+            uWorldGridOffset: { value: new THREE.Vector2(0, 0) },
+            uGroundGridOffset: { value: new THREE.Vector2(0, 0) },
+            uWaterGridOffset: { value: new THREE.Vector2(0, 0) },
+            uCharGridOffset: { value: new THREE.Vector2(0, 0) },
+            uFogGridOffset: { value: new THREE.Vector2(0, 0) },
+            uAtlasGrid: { value: new THREE.Vector2(this.asciiAtlas.cols, this.asciiAtlas.rows) },
+            uGroundColor: { value: new THREE.Color(this.cfg.groundColor) },
+            uGroundDetail: { value: this.cfg.groundDetail },
+            uBlackPoint: { value: this.cfg.contrastBlackPoint },
+            uBlackBloomStrength: { value: this.cfg.blackBloomStrength },
+            uGlyphSmoothing: { value: this.cfg.glyphSmoothing },
+            uWaterMode: { value: 1 },
+            uFogMode: { value: 0 },
+            uDebugView: { value: 0 },
+          },
+          depthTest: false,
+          depthWrite: false,
+        });
+        this.compositeScene = new THREE.Scene();
+        this.compositeScene.add(new THREE.Mesh(this.quadGeo, this.compositeMat));
+
+        // Optical White Bloom Extract
+        this.whiteBrightMat = new THREE.ShaderMaterial({
+          vertexShader: fullVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec2 vUv;
+            uniform sampler2D uInputTex;
+            uniform float uThreshold;
+            const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+            void main() {
+              vec3 c = texture2D(uInputTex, vUv).rgb;
+              float L = dot(c, LUMA);
+              float knee = smoothstep(uThreshold, uThreshold + 0.34, L);
+              gl_FragColor = vec4(c * knee, 1.0);
+            }
+          `,
+          uniforms: {
+            uInputTex: { value: this.compositeRT.texture },
+            uThreshold: { value: this.cfg.whiteBloomThreshold },
+          },
+          depthTest: false,
+          depthWrite: false,
+        });
+        this.whiteBrightScene = new THREE.Scene();
+        this.whiteBrightScene.add(new THREE.Mesh(this.quadGeo, this.whiteBrightMat));
+
+        // Final Screen Output (with subtle filmic micro-smoothing to unify crisp ASCII & organic bloom)
+        this.finalMat = new THREE.ShaderMaterial({
+          vertexShader: fullVert,
+          fragmentShader: `
+            precision highp float;
+            varying vec2 vUv;
+            uniform sampler2D uCompositeTex;
+            uniform sampler2D uWhiteBloomTex;
+            uniform vec2 uResolution;
+            uniform float uWhiteBloomStrength;
+            uniform float uGlyphSmoothing;
+            uniform vec3 uBloomTint;
+            uniform int uDebugView;
+            void main() {
+              vec3 center = texture2D(uCompositeTex, vUv).rgb;
+              vec2 px = 0.65 / max(uResolution, vec2(1.0));
+              vec3 soft = (
+                center * 4.0
+                + texture2D(uCompositeTex, vUv + vec2( px.x,  0.0)).rgb
+                + texture2D(uCompositeTex, vUv + vec2(-px.x,  0.0)).rgb
+                + texture2D(uCompositeTex, vUv + vec2( 0.0,  px.y)).rgb
+                + texture2D(uCompositeTex, vUv + vec2( 0.0, -px.y)).rgb
+              ) / 8.0;
+              vec3 base = mix(center, soft, clamp(uGlyphSmoothing, 0.0, 1.0) * 0.42);
+              vec3 bloom = texture2D(uWhiteBloomTex, vUv).rgb;
+
+              if (uDebugView == 6) {
+                gl_FragColor = vec4(bloom * 1.4 * uBloomTint, 1.0);
+                return;
+              }
+              if (uDebugView != 0) {
+                gl_FragColor = vec4(base, 1.0);
+                return;
+              }
+
+              vec3 outCol = base + bloom * uWhiteBloomStrength * uBloomTint;
+              float vig = 1.0 - smoothstep(0.56, 1.28, length((vUv - 0.5) * vec2(1.32, 1.08)));
+              outCol *= mix(0.84, 1.0, vig);
+              gl_FragColor = vec4(outCol, 1.0);
+            }
+          `,
+          uniforms: {
+            uCompositeTex: { value: this.compositeRT.texture },
+            uWhiteBloomTex: { value: this.whiteBloomA.texture },
+            uResolution: { value: new THREE.Vector2(1, 1) },
+            uWhiteBloomStrength: { value: this.cfg.whiteBloomStrength },
+            uGlyphSmoothing: { value: this.cfg.glyphSmoothing },
+            uBloomTint: { value: new THREE.Color(this.cfg.overallLightColor) },
+            uDebugView: { value: 0 },
+          },
+          depthTest: false,
+          depthWrite: false,
+        });
+        this.finalScene = new THREE.Scene();
+        this.finalScene.add(new THREE.Mesh(this.quadGeo, this.finalMat));
+      }
+
+      /* --- Texel-Snapped Primary Shadow Camera (Zero Shadow Crawling) --- */
+      updateTexelSnappedKeyLight() {
+        const rad = (this.cfg.keyLightAngle * Math.PI) / 180;
+        const dist = 17.5;
+        const dirX = Math.sin(rad) * dist;
+        const dirY = 14.5;
+        const dirZ = Math.cos(rad) * dist;
+
+        // Snap shadow target strictly to shadow-map texel grid in world XZ
+        const texelWorld = (this.shadowHalfExtent * 2) / 2048;
+        const snapX = Math.round(0 / texelWorld) * texelWorld;
+        const snapZ = Math.round(0 / texelWorld) * texelWorld;
+
+        const mainCol = new THREE.Color(this.cfg.overallLightColor);
+        const ambCol = new THREE.Color(this.cfg.ambientTintColor);
+
+        this.keyLight.target.position.set(snapX, 0, snapZ);
+        this.keyLight.position.set(snapX + dirX, dirY, snapZ + dirZ);
+        this.keyLight.intensity = this.cfg.keyLightIntensity;
+        this.keyLight.color.copy(mainCol);
+
+        this.hemiLight.color.copy(mainCol).lerp(ambCol, 0.42);
+        this.hemiLight.groundColor.copy(ambCol).multiplyScalar(0.55);
+
+        this.charKey.position.set(dirX, dirY, dirZ);
+        this.charKey.intensity = this.cfg.keyLightIntensity * 1.05;
+        this.charKey.color.copy(mainCol);
+
+        this.charHemi.color.copy(mainCol).lerp(ambCol, 0.35);
+        this.charHemi.groundColor.copy(ambCol).multiplyScalar(0.65);
+        this.charRim.color.copy(mainCol).lerp(new THREE.Color(0xffffff), 0.25);
+
+        this.sharedUniforms.uKeyLightDir.value.set(dirX, dirY, dirZ).normalize();
+        this.sharedUniforms.uOverallLightColor.value.copy(mainCol);
+        this.sharedUniforms.uAmbientTintColor.value.copy(ambCol);
+      }
+      /* --- Update Continuous Entity/World-Locked ASCII Grid Offsets (Zero 1px Snapping!) --- */
+      updateGridLockOffsets() {
+        const u = this.compositeMat.uniforms;
+        if (this.cfg.gridLockMode !== 'entity-world') {
+          u.uWorldGridOffset.value.set(0, 0);
+          u.uGroundGridOffset.value.set(0, 0);
+          u.uWaterGridOffset.value.set(0, 0);
+          u.uCharGridOffset.value.set(0, 0);
+          u.uFogGridOffset.value.set(0, 0);
+          return;
+        }
+
+        this.renderer.getDrawingBufferSize(this.drawSize);
+        const w = this.drawSize.x;
+        const h = this.drawSize.y;
+        if (w <= 0 || h <= 0) return;
+
+        // Continuous floating-point modulo eliminates discrete 1px grid snaps when decelerating or stopping
+        const contMod = (px, cell) => ((px % cell) + cell) % cell;
+
+        // 1. World / Ground / Water / Fog grids anchored smoothly to world origin (0, 0, 0)
+        this.projVec.set(0, 0, 0).project(this.camera);
+        const wPx = (this.projVec.x * 0.5 + 0.5) * w;
+        const wPy = (this.projVec.y * 0.5 + 0.5) * h;
+
+        const wc = u.uWorldCell.value;
+        const gc = u.uGroundCell.value;
+        const wac = u.uWaterCell.value;
+        const fc = u.uFogCell.value;
+        u.uWorldGridOffset.value.set(contMod(wPx, wc.x), contMod(wPy, wc.y));
+        u.uGroundGridOffset.value.set(contMod(wPx, gc.x), contMod(wPy, gc.y));
+        u.uWaterGridOffset.value.set(contMod(wPx, wac.x), contMod(wPy, wac.y));
+        u.uFogGridOffset.value.set(contMod(wPx, fc.x), contMod(wPy, fc.y));
+
+        // 2. Character 2x ASCII grid anchored continuously to the knight's own projected torso
+        this.projVec.set(this.playerPos.x, this.playerPos.y + 0.9, this.playerPos.z).project(this.camera);
+        const cPx = (this.projVec.x * 0.5 + 0.5) * w;
+        const cPy = (this.projVec.y * 0.5 + 0.5) * h;
+        const cc = u.uCharCell.value;
+        u.uCharGridOffset.value.set(contMod(cPx, cc.x), contMod(cPy, cc.y));
+      }
+
+      applyConfigToShaders() {
+        const c = this.cfg;
+        this.updateTexelSnappedKeyLight();
+
+        this.sharedUniforms.uPlayerAuraRadius.value = c.playerAuraRadius;
+        this.sharedUniforms.uPlayerAuraIntensity.value = c.playerAuraIntensity;
+        this.sharedUniforms.uLocalShadowLift.value = c.localShadowLift;
+        this.sharedUniforms.uEdgeDarken.value = c.outerEdgeDarkening;
+        this.sharedUniforms.uGroundDetail.value = c.groundDetail;
+
+        for (let i = 0; i < this.normalMappedMaterials.length; i++) {
+          const m = this.normalMappedMaterials[i];
+          const s = m.userData.baseNormalScale * (c.normalBumpStrength / 1.95);
+          m.normalScale.set(s, s);
+        }
+
+        this.groundColorUniform.value.set(c.groundColor);
+        this.compositeMat.uniforms.uGroundColor.value.set(c.groundColor);
+        this.compositeMat.uniforms.uGroundDetail.value = c.groundDetail;
+
+        this.grassUniforms.uWindSpeed.value = c.windSpeed;
+        this.grassUniforms.uGrassFineness.value = c.grassFineness;
+        this.grassUniforms.uGrassPacking.value = c.grassPacking;
+        this.grassUniforms.uGrassBaseColor.value.set(c.grassBaseColor);
+        this.grassUniforms.uGrassTipColor.value.set(c.grassTipColor);
+        if (this.grassMesh && this.maxGrassPlaced) {
+          this.grassMesh.geometry.instanceCount = Math.max(
+            500,
+            Math.floor(this.maxGrassPlaced * Math.min(1.0, c.grassPacking / 2.5))
+          );
+        }
+
+        this.flowerUniforms.uFlowerColor.value.set(c.flowerColor);
+        this.flowerUniforms.uFlowerAccentColor.value.set(c.flowerAccentColor);
+
+        this.treeCanopyUniforms.uSilverContour.value = c.silverTreeContour;
+        this.fogUniforms.uFogOpacity.value = c.fogOpacity;
+        this.waterBaseUniforms.uFlowSpeed.value = c.waterFlowSpeed;
+        this.waterBaseUniforms.uWakeStrength.value = c.wakeStrength;
+        const isTrueAsciiWater = c.waterMode === 'true-ascii' ? 1 : 0;
+        this.waterBaseUniforms.uWaterMode.value = isTrueAsciiWater;
+
+        this.compositeMat.uniforms.uBlackPoint.value = c.contrastBlackPoint;
+        this.compositeMat.uniforms.uBlackBloomStrength.value = c.blackBloomStrength;
+        this.compositeMat.uniforms.uGlyphSmoothing.value = c.glyphSmoothing;
+        this.compositeMat.uniforms.uWaterMode.value = isTrueAsciiWater;
+        this.compositeMat.uniforms.uFogMode.value = c.fogMode === 'micro-ascii' ? 0 : (c.fogMode === 'fine-ascii' ? 1 : 2);
+        this.compositeMat.uniforms.uDebugView.value = this.debugView;
+
+        this.whiteBrightMat.uniforms.uThreshold.value = c.whiteBloomThreshold;
+        this.finalMat.uniforms.uWhiteBloomStrength.value = c.whiteBloomStrength;
+        this.finalMat.uniforms.uGlyphSmoothing.value = c.glyphSmoothing;
+        this.finalMat.uniforms.uBloomTint.value
+          .set(c.overallLightColor)
+          .lerp(new THREE.Color(0xffffff), 0.32);
+        this.finalMat.uniforms.uDebugView.value = this.debugView;
+
+        this.updateCellSizes();
+      }
+
+      updateCellSizes() {
+        const dpr = this.renderer.getPixelRatio();
+        const c = this.cfg;
+
+        const wX = Math.max(4, Math.round(c.worldCellSize * dpr));
+        const wY = Math.max(6, Math.round(c.worldCellSize * 1.42 * dpr));
+
+        const cX = Math.max(2, Math.round(wX / c.charDensity));
+        const cY = Math.max(3, Math.round(wY / c.charDensity));
+
+        const gX = Math.max(2, Math.round(wX / c.groundDensity));
+        const gY = Math.max(3, Math.round(wY / c.groundDensity));
+
+        const waX = Math.max(2, Math.round(wX / (c.waterDensity || 1.5)));
+        const waY = Math.max(3, Math.round(wY / (c.waterDensity || 1.5)));
+
+        const fogDiv = c.fogMode === 'fine-ascii' ? 2.0 : c.fogMicroScale;
+        const fX = Math.max(2, Math.round(wX / fogDiv));
+        const fY = Math.max(2, Math.round(wY / fogDiv));
+
+        const u = this.compositeMat.uniforms;
+        u.uWorldCell.value.set(wX, wY);
+        u.uCharCell.value.set(cX, cY);
+        u.uGroundCell.value.set(gX, gY);
+        u.uWaterCell.value.set(waX, waY);
+        u.uFogCell.value.set(fX, fY);
+
+        this.gridTelemetry.textContent = `W:${wX}x${wY} C:${cX}x${cY} G:${gX}x${gY} R:${waX}x${waY}`;
+      }
+
+      handleResize() {
+        const rect = this.viewportEl.getBoundingClientRect();
+        const cssW = Math.max(1, Math.floor(rect.width));
+        const cssH = Math.max(1, Math.floor(rect.height));
+
+        this.renderer.setSize(cssW, cssH, false);
+        this.camera.aspect = cssW / cssH;
+        this.camera.updateProjectionMatrix();
+
+        this.renderer.getDrawingBufferSize(this.drawSize);
+        const w = Math.max(1, this.drawSize.x);
+        const h = Math.max(1, this.drawSize.y);
+        const hw = Math.max(1, Math.floor(w / 2));
+        const hh = Math.max(1, Math.floor(h / 2));
+        const qw = Math.max(1, Math.floor(w / 4));
+        const qh = Math.max(1, Math.floor(h / 4));
+
+        this.reflRT.setSize(hw, hh);
+        this.groundRT.setSize(w, h);
+        this.waterBaseRT.setSize(w, h);
+        this.worldRT.setSize(w, h);
+        this.worldMaskRT.setSize(w, h);
+        this.charRT.setSize(w, h);
+        this.charMaskRT.setSize(w, h);
+        this.grassRT.setSize(w, h);
+        this.atmoRT.setSize(w, h);
+        this.compositeRT.setSize(w, h);
+
+        this.blackBloomA.setSize(qw, qh);
+        this.blackBloomB.setSize(qw, qh);
+        this.whiteBloomA.setSize(qw, qh);
+        this.whiteBloomB.setSize(qw, qh);
+
+        this.compositeMat.uniforms.uResolution.value.set(w, h);
+        this.finalMat.uniforms.uResolution.value.set(w, h);
+        this.waterBaseUniforms.uResolution.value.set(w, h);
+        this.blurMat.uniforms.uTexelSize.value.set(1 / qw, 1 / qh);
+        this.updateCellSizes();
+      }
+
+      /* --- Dynamic 32-Node Water Wake Simulation (Drifts Downstream & Bends Around Rocks) --- */
+      spawnWakeNode(x, z, dx, dz, intensity) {
+        const len = Math.hypot(dx, dz);
+        const ndx = len > 0.01 ? dx / len : -INV_SQRT2;
+        const ndz = len > 0.01 ? dz / len : INV_SQRT2;
+        this.wakeNodes[this.wakeCursor].set(x, z, 0.01, intensity);
+        this.wakeDirs[this.wakeCursor].set(ndx, ndz);
+        this.wakeCursor = (this.wakeCursor + 1) % MAX_WAKE_NODES;
+      }
+
+      triggerDashOrSplash() {
+        if (this.dashCooldown > 0) return;
+        this.dashTimer = 0.22;
+        this.dashCooldown = 0.65;
+
+        const speed = Math.hypot(this.playerVel.x, this.playerVel.z);
+        if (speed > 0.2) {
+          this.dashDir.set(this.playerVel.x / speed, this.playerVel.z / speed);
+        } else {
+          this.dashDir.set(Math.sin(this.playerYaw), Math.cos(this.playerYaw));
+        }
+
+        // Dramatic expanding splash wave down the creek when dashing in water!
+        if (riverSDF(this.playerPos.x, this.playerPos.z) < 0.2) {
+          this.spawnWakeNode(this.playerPos.x, this.playerPos.z, this.dashDir.x, this.dashDir.y, 1.9);
+          this.spawnWakeNode(this.playerPos.x - 0.35, this.playerPos.z + 0.35, -INV_SQRT2, INV_SQRT2, 1.55);
+          this.spawnWakeNode(this.playerPos.x + 0.25, this.playerPos.z - 0.25, this.dashDir.x, this.dashDir.y, 1.35);
+          this.showToast('Creek Splash Wave!');
+        }
+      }
+
+      updateWakeSimulation(dt, inRiver, moveSpeed) {
+        const advectSpeed = (0.35 + this.cfg.waterFlowSpeed * 2.1) * dt;
+
+        // 1. Advect every active wake node physically downstream & curl around rocks
+        for (let i = 0; i < MAX_WAKE_NODES; i++) {
+          const wn = this.wakeNodes[i];
+          if (wn.z > 2.8 || wn.w <= 0.001) continue;
+
+          wn.z += dt;
+          let fx = -INV_SQRT2;
+          let fz = INV_SQRT2;
+
+          for (let r = 0; r < RIVER_ROCKS.length; r++) {
+            const rk = RIVER_ROCKS[r];
+            const dx = wn.x - rk.x;
+            const dz = wn.y - rk.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist < rk.r * 2.6 && dist > 0.001) {
+              const nx = dx / dist;
+              const nz = dz / dist;
+              const into = fx * nx + fz * nz;
+              const prox = 1.0 - Math.min(1, dist / (rk.r * 2.6));
+              let tx = fx - nx * into;
+              let tz = fz - nz * into;
+              const tl = Math.hypot(tx, tz) || 1;
+              tx /= tl;
+              tz /= tl;
+              fx = fx * (1 - prox * 0.85) + tx * (prox * 0.85);
+              fz = fz * (1 - prox * 0.85) + tz * (prox * 0.85);
+            }
+          }
+          const fl = Math.hypot(fx, fz) || 1;
+          wn.x += (fx / fl) * advectSpeed;
+          wn.y += (fz / fl) * advectSpeed;
+        }
+
+        // 2. Spawn fresh trailing ripples when wading OR continuous standing vortices when stationary in stream
+        if (inRiver) {
+          if (moveSpeed > 0.35) {
+            this.wakeSpawnAccum += dt;
+            const interval = this.dashTimer > 0 ? 0.045 : 0.085;
+            if (this.wakeSpawnAccum >= interval) {
+              this.wakeSpawnAccum = 0;
+              const inten = this.dashTimer > 0 ? 1.55 : Math.min(1.25, 0.55 + moveSpeed * 0.16);
+              this.spawnWakeNode(
+                this.playerPos.x + (Math.random() - 0.5) * 0.16,
+                this.playerPos.z + (Math.random() - 0.5) * 0.16,
+                this.playerVel.x,
+                this.playerVel.z,
+                inten
+              );
+            }
+          } else {
+            // Standing still in creek gently parts the stream without rapid buzzing oscillations
+            this.standShedAccum += dt;
+            const standInterval = Math.max(0.55, 1.05 - this.cfg.waterFlowSpeed * 0.45);
+            if (this.standShedAccum >= standInterval) {
+              this.standShedAccum = 0;
+              this.spawnWakeNode(
+                this.playerPos.x - INV_SQRT2 * 0.24 + (Math.random() - 0.5) * 0.14,
+                this.playerPos.z + INV_SQRT2 * 0.24 + (Math.random() - 0.5) * 0.14,
+                -INV_SQRT2,
+                INV_SQRT2,
+                0.36
+              );
+            }
+          }
+        }
+      }
+
+      /* --- Playable WASD + Space Dash + Scenic Auto-Patrol --- */
+      updateKnight(dt) {
+        if (this.dashCooldown > 0) this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+        if (this.dashTimer > 0) this.dashTimer = Math.max(0, this.dashTimer - dt);
+
+        let moveX = 0;
+        let moveZ = 0;
+
+        if (this.autoPatrol) {
+          this.patrolTime += dt * 0.25;
+          // Scenic loop: through pillar shadows -> past ancient tree bank -> wading across rock-filled creek -> back through fog
+          const targetX = -0.8 + Math.sin(this.patrolTime) * 4.8 + Math.cos(this.patrolTime * 2.0) * 1.6;
+          const targetZ = -0.6 + Math.cos(this.patrolTime) * 3.8 + Math.sin(this.patrolTime * 1.4) * 1.4;
+          const dx = targetX - this.playerPos.x;
+          const dz = targetZ - this.playerPos.z;
+          const len = Math.hypot(dx, dz);
+          if (len > 0.12) {
+            moveX = dx / len;
+            moveZ = dz / len;
+          }
+        } else {
+          const forward = new THREE.Vector3();
+          this.camera.getWorldDirection(forward);
+          forward.y = 0;
+          forward.normalize();
+          const right = new THREE.Vector3(-forward.z, 0, forward.x);
+
+          const inF = (this.keys.w ? 1 : 0) - (this.keys.s ? 1 : 0);
+          const inR = (this.keys.d ? 1 : 0) - (this.keys.a ? 1 : 0);
+          if (inF !== 0 || inR !== 0) {
+            moveX = forward.x * inF + right.x * inR;
+            moveZ = forward.z * inF + right.z * inR;
+            const len = Math.hypot(moveX, moveZ) || 1;
+            moveX /= len;
+            moveZ /= len;
+          }
+        }
+
+        const inRiver = riverSDF(this.playerPos.x, this.playerPos.z) < 0;
+        let targetVx, targetVz;
+        if (this.dashTimer > 0) {
+          const dashSpd = inRiver ? 8.2 : 10.4;
+          targetVx = this.dashDir.x * dashSpd;
+          targetVz = this.dashDir.y * dashSpd;
+        } else {
+          const speed = inRiver ? 2.7 : 3.9;
+          targetVx = moveX * speed;
+          targetVz = moveZ * speed;
+        }
+
+        const accel = 1 - Math.exp(-15 * dt);
+        this.playerVel.x += (targetVx - this.playerVel.x) * accel;
+        this.playerVel.z += (targetVz - this.playerVel.z) * accel;
+        if (Math.abs(targetVx) < 0.001 && Math.abs(targetVz) < 0.001 && Math.hypot(this.playerVel.x, this.playerVel.z) < 0.025) {
+          this.playerVel.x = 0;
+          this.playerVel.z = 0;
+        }
+
+        this.playerPos.x += this.playerVel.x * dt;
+        this.playerPos.z += this.playerVel.z * dt;
+
+        this.playerPos.x = Math.max(-11.5, Math.min(11.5, this.playerPos.x));
+        this.playerPos.z = Math.max(-11.5, Math.min(11.5, this.playerPos.z));
+
+        // Circle collision against pillars, tree trunk, ruin blocks & large creek boulders
+        const pRad = 0.52;
+        for (const c of WORLD_CASTERS) {
+          const dx = this.playerPos.x - c.x;
+          const dz = this.playerPos.z - c.z;
+          const dist = Math.hypot(dx, dz);
+          const minD = pRad + c.r;
+          if (dist < minD && dist > 0.0001) {
+            this.playerPos.x = c.x + (dx / dist) * minD;
+            this.playerPos.z = c.z + (dz / dist) * minD;
+          }
+        }
+        for (const rk of RIVER_ROCKS) {
+          if (rk.r < 0.72) continue;
+          const dx = this.playerPos.x - rk.x;
+          const dz = this.playerPos.z - rk.z;
+          const dist = Math.hypot(dx, dz);
+          const minD = pRad + rk.r * 0.90;
+          if (dist < minD && dist > 0.0001) {
+            this.playerPos.x = rk.x + (dx / dist) * minD;
+            this.playerPos.z = rk.z + (dz / dist) * minD;
+          }
+        }
+
+        const curSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+        const isMoving = curSpeed > 0.16;
+        this.moveBlend += ((isMoving ? 1 : 0) - this.moveBlend) * (1 - Math.exp(-10 * dt));
+
+        if (isMoving) {
+          const targetYaw = Math.atan2(this.playerVel.x, this.playerVel.z);
+          let diff = targetYaw - this.playerYaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          this.playerYaw += diff * (1 - Math.exp(-12 * dt));
+          this.walkPhase += curSpeed * dt * 2.1;
+        }
+
+        const nowInRiver = riverSDF(this.playerPos.x, this.playerPos.z) < 0;
+        const targetY = nowInRiver ? -0.14 : 0.0;
+        this.playerPos.y += (targetY - this.playerPos.y) * (1 - Math.exp(-10 * dt));
+
+        this.charGroup.position.copy(this.playerPos);
+        this.charGroup.rotation.y = this.playerYaw;
+
+        // Articulated stride + knee lift + dash lean
+        const r = this.knightRig;
+        const mb = this.moveBlend;
+        const dashLean = this.dashTimer > 0 ? 0.34 : 0.0;
+        const s = Math.sin(this.walkPhase);
+        const c = Math.cos(this.walkPhase);
+        const breath = Math.sin(this.elapsed * 2.2);
+
+        r.hips.position.y = 0.94 + Math.abs(c) * 0.052 * mb + breath * 0.012 * (1 - mb);
+        r.hips.rotation.y = s * 0.11 * mb;
+        r.torso.rotation.y = -s * 0.15 * mb;
+        r.torso.rotation.x = 0.13 * mb + dashLean + (0.03 + breath * 0.02) * (1 - mb);
+        r.head.rotation.y = s * 0.06 * mb;
+
+        r.leftLeg.hip.rotation.x = s * 0.68 * mb;
+        r.leftLeg.knee.rotation.x = Math.max(0, -Math.sin(this.walkPhase - 0.35)) * 0.92 * mb;
+        r.rightLeg.hip.rotation.x = -s * 0.68 * mb;
+        r.rightLeg.knee.rotation.x = Math.max(0, Math.sin(this.walkPhase - 0.35)) * 0.92 * mb;
+
+        r.leftArm.shoulder.rotation.set(-s * 0.54 * mb + 0.12 * (1 - mb), 0, 0.16);
+        r.leftArm.elbow.rotation.set(-0.32 - Math.max(0, -s) * 0.35 * mb, 0, 0);
+        r.rightArm.shoulder.rotation.set(s * 0.34 * mb + 0.18, 0, -0.18);
+        r.rightArm.elbow.rotation.set(-0.42, 0, 0);
+        r.cape.rotation.x = 0.10 + 0.32 * mb + dashLean * 1.4 + Math.sin(this.elapsed * 3.0) * 0.05;
+
+        this.sharedUniforms.uPlayerPos.value.copy(this.playerPos);
+        this.waterBaseUniforms.uPlayerInRiver.value = nowInRiver ? 1.0 : 0.0;
+        this.wadeTelemetry.textContent = nowInRiver ? 'Wading Creek (Live Wake)' : 'Moonlit Meadow';
+
+        this.updateWakeSimulation(dt, nowInRiver, curSpeed);
+      }
+
+      updateCamera(dt) {
+        const cs = this.camState;
+        const damp = 1 - Math.exp(-10 * dt);
+        cs.yaw += (cs.targetYaw - cs.yaw) * damp;
+        cs.pitch += (cs.targetPitch - cs.pitch) * damp;
+        cs.distance += (cs.targetDistance - cs.distance) * damp;
+
+        // Crisp follow prevents lingering post-stop camera crawl while keeping motion buttery smooth
+        const followDamp = 1 - Math.exp(-11.5 * dt);
+        const dxF = this.playerPos.x - cs.focus.x;
+        const dzF = this.playerPos.z - cs.focus.z;
+        if (Math.hypot(dxF, dzF) < 0.0008 && Math.hypot(this.playerVel.x, this.playerVel.z) < 0.01) {
+          cs.focus.x = this.playerPos.x;
+          cs.focus.z = this.playerPos.z;
+        } else {
+          cs.focus.x += dxF * followDamp;
+          cs.focus.z += dzF * followDamp;
+        }
+        cs.focus.y = 0.85;
+
+        const cosP = Math.cos(cs.pitch);
+        this.camera.position.set(
+          cs.focus.x + Math.sin(cs.yaw) * cosP * cs.distance,
+          cs.focus.y + Math.sin(cs.pitch) * cs.distance,
+          cs.focus.z + Math.cos(cs.yaw) * cosP * cs.distance
+        );
+        this.camera.lookAt(cs.focus);
+        this.camera.updateMatrixWorld(true);
+
+        this.sharedUniforms.uPlayerViewPos.value
+          .copy(this.playerPos)
+          .add(new THREE.Vector3(0, 1.0, 0))
+          .applyMatrix4(this.camera.matrixWorldInverse);
+      }
+
+      /* --- Execute All V2.1 Render Passes --- */
+      renderFrame() {
+        const r = this.renderer;
+        this.updateGridLockOffsets();
+
+        // 0. Planar Mirrored Knight Reflection -> reflRT
+        const origY = this.charGroup.position.y;
+        this.charGroup.scale.y = -1;
+        this.charGroup.position.y = -0.12 - origY;
+        r.setRenderTarget(this.reflRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        r.render(this.charScene, this.camera);
+        this.charGroup.scale.y = 1;
+        this.charGroup.position.y = origY;
+
+        // 1. World Ruins, Rocks, Trunk (+ Water Foam overlay only in Hybrid mode) -> worldRT
+        this.groundMesh.visible = false;
+        this.waterBaseMesh.visible = false;
+        this.worldSolidsGroup.visible = true;
+        this.waterFoamMesh.visible = this.cfg.waterMode !== 'true-ascii';
+        r.shadowMap.needsUpdate = true;
+        r.setRenderTarget(this.worldRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        r.render(this.worldScene, this.camera);
+        r.shadowMap.needsUpdate = false;
+
+        // 2. World Solid Silhouette & Material Mask -> worldMaskRT
+        this.waterFoamMesh.visible = false;
+        const prevWorldOverride = this.worldScene.overrideMaterial;
+        this.worldScene.overrideMaterial = this.worldSolidMaskMat;
+        r.setRenderTarget(this.worldMaskRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        r.render(this.worldScene, this.camera);
+        this.worldScene.overrideMaterial = prevWorldOverride;
+
+        // 3A. Micro-ASCII Ground (receiving exact texel-snapped shadows!) -> groundRT
+        this.groundMesh.visible = true;
+        this.waterBaseMesh.visible = false;
+        this.worldSolidsGroup.visible = false;
+        r.setRenderTarget(this.groundRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        r.render(this.worldScene, this.camera);
+
+        // 3B. Smooth Midnight Water Base + Dynamic Wake + Planar Reflection -> waterBaseRT
+        this.groundMesh.visible = false;
+        this.waterBaseMesh.visible = true;
+        r.setRenderTarget(this.waterBaseRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        r.render(this.worldScene, this.camera);
+
+        // 4. Depth-Occluded 2x-Fine Character -> charRT & charMaskRT
+        this.waterBaseMesh.visible = false;
+        this.worldSolidsGroup.visible = true;
+
+        r.setRenderTarget(this.charRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this.worldScene.overrideMaterial = this.depthOnlyMat;
+        r.render(this.worldScene, this.camera);
+        this.worldScene.overrideMaterial = prevWorldOverride;
+        r.render(this.charScene, this.camera);
+
+        r.setRenderTarget(this.charMaskRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this.worldScene.overrideMaterial = this.depthOnlyMat;
+        r.render(this.worldScene, this.camera);
+        this.worldScene.overrideMaterial = prevWorldOverride;
+        const prevCharOverride = this.charScene.overrideMaterial;
+        this.charScene.overrideMaterial = this.charMaskMat;
+        r.render(this.charScene, this.camera);
+        this.charScene.overrideMaterial = prevCharOverride;
+
+        // 5. Quarter-Res Gaussian Black Bloom Dark Halo
+        r.setRenderTarget(this.blackBloomA);
+        r.clear(true, false, false);
+        r.render(this.blackSeedScene, this.postCamera);
+
+        this.blurMat.uniforms.uRadius.value = this.cfg.blackBloomRadius;
+        this.blurMat.uniforms.uInputTex.value = this.blackBloomA.texture;
+        this.blurMat.uniforms.uDirection.value.set(1, 0);
+        r.setRenderTarget(this.blackBloomB);
+        r.clear(true, false, false);
+        r.render(this.blurScene, this.postCamera);
+
+        this.blurMat.uniforms.uInputTex.value = this.blackBloomB.texture;
+        this.blurMat.uniforms.uDirection.value.set(0, 1);
+        r.setRenderTarget(this.blackBloomA);
+        r.clear(true, false, false);
+        r.render(this.blurScene, this.postCamera);
+
+        // 6. Fine Typographic Grass (\ | / ' ,) & Flowers (o * ·) -> grassRT (depth-tested against ruins & knight)
+        r.setRenderTarget(this.grassRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this.worldScene.overrideMaterial = this.depthOnlyMat;
+        r.render(this.worldScene, this.camera);
+        this.worldScene.overrideMaterial = prevWorldOverride;
+        this.charScene.overrideMaterial = this.depthOnlyMat;
+        r.render(this.charScene, this.camera);
+        this.charScene.overrideMaterial = prevCharOverride;
+        r.render(this.grassScene, this.camera);
+
+        // 7. Drifting Ground Fog -> atmoRT (depth-tested against world ruins)
+        r.setRenderTarget(this.atmoRT);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this.worldScene.overrideMaterial = this.depthOnlyMat;
+        r.render(this.worldScene, this.camera);
+        this.worldScene.overrideMaterial = prevWorldOverride;
+        r.render(this.atmoScene, this.camera);
+
+        // 8. Multi-Tier Hybrid V2.1 Composite -> compositeRT
+        r.setRenderTarget(this.compositeRT);
+        r.clear(true, true, true);
+        r.render(this.compositeScene, this.postCamera);
+
+        // 8B. Layered Monumental Tree Canopy (\ | / o + Silver Moonlight Rim) drawn cleanly onto compositeRT
+        //     (depth-tested against trunk & boughs so canopy isn't darkened by trunk's Black Bloom halo & catches White Bloom!)
+        if (this.debugView === 0 || this.debugView === 8) {
+          r.clearDepth();
+          this.worldScene.overrideMaterial = this.depthOnlyMat;
+          r.render(this.worldScene, this.camera);
+          this.worldScene.overrideMaterial = prevWorldOverride;
+          r.render(this.treeCanopyScene, this.camera);
+        }
+
+        // 9. Quarter-Res Optical White Bloom -> Screen Output
+        r.setRenderTarget(this.whiteBloomA);
+        r.clear(true, false, false);
+        r.render(this.whiteBrightScene, this.postCamera);
+
+        this.blurMat.uniforms.uRadius.value = 1.65;
+        this.blurMat.uniforms.uInputTex.value = this.whiteBloomA.texture;
+        this.blurMat.uniforms.uDirection.value.set(1, 0);
+        r.setRenderTarget(this.whiteBloomB);
+        r.clear(true, false, false);
+        r.render(this.blurScene, this.postCamera);
+
+        this.blurMat.uniforms.uInputTex.value = this.whiteBloomB.texture;
+        this.blurMat.uniforms.uDirection.value.set(0, 1);
+        r.setRenderTarget(this.whiteBloomA);
+        r.clear(true, false, false);
+        r.render(this.blurScene, this.postCamera);
+
+        r.setRenderTarget(null);
+        r.clear(true, true, true);
+        r.render(this.finalScene, this.postCamera);
+      }
+
+      /* --- Lookdev Sidebar UI Builder --- */
+      initUI() {
+        this.controls = {};
+
+        const addSlider = (container, key, label, min, max, step, fmt) => {
+          const row = document.createElement('div');
+          row.className = 'field-row';
+          const top = document.createElement('div');
+          top.className = 'field-label';
+          const lbl = document.createElement('span');
+          lbl.textContent = label;
+          const val = document.createElement('span');
+          val.className = 'field-val';
+          val.textContent = fmt(this.cfg[key]);
+          top.append(lbl, val);
+
+          const input = document.createElement('input');
+          input.type = 'range';
+          input.min = String(min);
+          input.max = String(max);
+          input.step = String(step);
+          input.value = String(this.cfg[key]);
+
+          input.addEventListener('input', () => {
+            const num = parseFloat(input.value);
+            this.cfg[key] = num;
+            val.textContent = fmt(num);
+            this.applyConfigToShaders();
+          });
+
+          row.append(top, input);
+          container.appendChild(row);
+          this.controls[key] = { type: 'range', input, val, fmt };
+        };
+
+        const addSelect = (container, key, label, options) => {
+          const row = document.createElement('div');
+          row.className = 'field-row';
+          const top = document.createElement('div');
+          top.className = 'field-label';
+          const lbl = document.createElement('span');
+          lbl.textContent = label;
+          top.appendChild(lbl);
+
+          const sel = document.createElement('select');
+          sel.className = 'select-input';
+          for (const opt of options) {
+            const o = document.createElement('option');
+            o.value = opt.value;
+            o.textContent = opt.label;
+            sel.appendChild(o);
+          }
+          sel.value = this.cfg[key];
+          sel.addEventListener('change', () => {
+            this.cfg[key] = sel.value;
+            this.applyConfigToShaders();
+          });
+
+          row.append(top, sel);
+          container.appendChild(row);
+          this.controls[key] = { type: 'select', input: sel };
+        };
+
+        const addColor = (container, key, label) => {
+          const row = document.createElement('div');
+          row.className = 'color-row';
+          const lbl = document.createElement('span');
+          lbl.textContent = label;
+
+          const right = document.createElement('div');
+          right.className = 'color-right';
+          const hex = document.createElement('span');
+          hex.className = 'hex-val';
+          hex.textContent = this.cfg[key];
+
+          const input = document.createElement('input');
+          input.type = 'color';
+          input.value = this.cfg[key];
+          input.addEventListener('input', () => {
+            this.cfg[key] = input.value;
+            hex.textContent = input.value;
+            this.applyConfigToShaders();
+          });
+
+          right.append(hex, input);
+          row.append(lbl, right);
+          container.appendChild(row);
+          this.controls[key] = { type: 'color', input, hex };
+        };
+
+        // 1. Colors & Lighting
+        const gColors = document.getElementById('group-colors');
+        addColor(gColors, 'overallLightColor', 'Overall Lighting');
+        addColor(gColors, 'ambientTintColor', 'Ambient / Fill');
+        addColor(gColors, 'groundColor', 'Ground Base');
+        addColor(gColors, 'grassBaseColor', 'Grass Base');
+        addColor(gColors, 'grassTipColor', 'Grass Tip');
+        addColor(gColors, 'flowerColor', 'Flowers (Primary)');
+        addColor(gColors, 'flowerAccentColor', 'Flowers (Accent)');
+
+        // 2. ASCII Grids & Ground Detail
+        const gGridGround = document.getElementById('group-grid-ground');
+        addSlider(gGridGround, 'worldCellSize', 'World Cell Size', 4, 14, 1, (v) => `${v}px`);
+        addSlider(gGridGround, 'charDensity', 'Char Density (Fine)', 1, 3, 0.5, (v) => `${v.toFixed(1)}x`);
+        addSlider(gGridGround, 'groundDensity', 'Ground ASCII Density', 1.0, 4.0, 0.25, (v) => `${v.toFixed(2)}x`);
+        addSlider(gGridGround, 'groundDetail', 'Ground Surface Detail', 0.0, 2.5, 0.05, (v) => v.toFixed(2));
+        addSlider(gGridGround, 'glyphSmoothing', 'Filmic Glyph Smoothing', 0.0, 1.0, 0.05, (v) => v.toFixed(2));
+        addSelect(gGridGround, 'gridLockMode', 'Grid Lock Mode', [
+          { value: 'entity-world', label: 'Continuous World + Entity (Zero Snap)' },
+          { value: 'screen-fixed', label: 'Screen Fixed (Compare)' },
+        ]);
+        addSlider(gGridGround, 'contrastBlackPoint', 'Black Point', 0, 0.25, 0.005, (v) => v.toFixed(3));
+
+        // 3. Grass & Foliage
+        const gGrass = document.getElementById('group-grass');
+        addSlider(gGrass, 'grassPacking', 'Grass Packing / Density', 0.5, 2.5, 0.05, (v) => `${v.toFixed(2)}x`);
+        addSlider(gGrass, 'grassFineness', 'Grass Fineness', 0.7, 2.4, 0.05, (v) => `${v.toFixed(2)}x`);
+        addSlider(gGrass, 'windSpeed', 'Wind Speed', 0, 2.5, 0.05, (v) => `${v.toFixed(2)}x`);
+        addSlider(gGrass, 'silverTreeContour', 'Silver Tree Contour', 0, 2.0, 0.05, (v) => v.toFixed(2));
+
+        // 4. Lighting & Normals
+        const gLight = document.getElementById('group-lighting');
+        addSlider(gLight, 'keyLightAngle', 'Key Light Angle', 0, 360, 2, (v) => `${Math.round(v)}°`);
+        addSlider(gLight, 'keyLightIntensity', 'Key Light Intensity', 0.5, 6.0, 0.05, (v) => v.toFixed(2));
+        addSlider(gLight, 'playerAuraRadius', 'Player Aura Radius', 1, 12, 0.2, (v) => `${v.toFixed(1)}u`);
+        addSlider(gLight, 'playerAuraIntensity', 'Player Aura Intensity', 0, 3.0, 0.05, (v) => v.toFixed(2));
+        addSlider(gLight, 'localShadowLift', 'Local Shadow Lift', 0, 1.0, 0.02, (v) => v.toFixed(2));
+        addSlider(gLight, 'normalBumpStrength', 'Normal Bump Strength', 0, 3.0, 0.05, (v) => v.toFixed(2));
+        addSlider(gLight, 'outerEdgeDarkening', 'Outer Edge Darkening', 0, 2.5, 0.05, (v) => v.toFixed(2));
+
+        // 5. Bloom, Fog & River
+        const gBloomWater = document.getElementById('group-bloom-water');
+        addSlider(gBloomWater, 'whiteBloomStrength', 'White Bloom Strength', 0, 2.5, 0.02, (v) => v.toFixed(2));
+        addSlider(gBloomWater, 'whiteBloomThreshold', 'White Bloom Threshold', 0.1, 0.9, 0.02, (v) => v.toFixed(2));
+        addSlider(gBloomWater, 'blackBloomStrength', 'Black Bloom Strength', 0, 2.5, 0.02, (v) => v.toFixed(2));
+        addSlider(gBloomWater, 'blackBloomRadius', 'Black Bloom Radius', 0.5, 4.0, 0.05, (v) => `${v.toFixed(2)}x`);
+        addSelect(gBloomWater, 'fogMode', 'Fog Mode', [
+          { value: 'micro-ascii', label: 'Micro-ASCII (Ultra-Fine)' },
+          { value: 'fine-ascii', label: 'Fine ASCII (2x)' },
+          { value: 'smooth', label: 'Smooth Mist (Non-ASCII)' },
+        ]);
+        addSlider(gBloomWater, 'fogMicroScale', 'Fog Micro Scale', 2, 5, 0.5, (v) => `${v.toFixed(1)}x`);
+        addSlider(gBloomWater, 'fogOpacity', 'Fog Opacity', 0, 1.0, 0.02, (v) => v.toFixed(2));
+        addSelect(gBloomWater, 'waterMode', 'Water Style', [
+          { value: 'true-ascii', label: 'True ASCII (Flowing)' },
+          { value: 'hybrid', label: 'Hybrid Smooth + ASCII' },
+        ]);
+        addSlider(gBloomWater, 'waterDensity', 'Water ASCII Density', 1.0, 3.0, 0.25, (v) => `${v.toFixed(2)}x`);
+        addSlider(gBloomWater, 'waterFlowSpeed', 'Water Flow Speed', 0, 2.0, 0.05, (v) => `${v.toFixed(2)}x`);
+        addSlider(gBloomWater, 'wakeStrength', 'Wake Strength', 0, 1.5, 0.05, (v) => v.toFixed(2));
+
+        // Quick Atmosphere Presets (Moonlit Ruins / Golden Sunset / Violet Twilight)
+        const presetBtns = document.querySelectorAll('button[data-preset]');
+        presetBtns.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const key = btn.dataset.preset;
+            if (!LOOKDEV_PRESETS[key]) return;
+            presetBtns.forEach((b) => b.classList.remove('active'));
+            btn.classList.add('active');
+            this.cfg = { ...LOOKDEV_PRESETS[key] };
+            this.syncControls();
+            this.applyConfigToShaders();
+            this.showToast(`Loaded Preset: ${this.cfg.label}`);
+          });
+        });
+
+        // Top-Left HUD & Collapse / Footer Actions
+        this.patrolBtn = document.getElementById('btn-patrol');
+        this.patrolBtn.addEventListener('click', () => this.setAutoPatrol(!this.autoPatrol));
+
+        document.getElementById('debug-view-select').addEventListener('change', (e) => {
+          this.debugView = parseInt(e.target.value, 10) || 0;
+          this.applyConfigToShaders();
+        });
+
+        const inspector = document.getElementById('inspector');
+        const reopen = document.getElementById('btn-reopen');
+        document.getElementById('btn-collapse').addEventListener('click', () => {
+          inspector.classList.add('collapsed');
+          reopen.classList.add('visible');
+        });
+        reopen.addEventListener('click', () => {
+          inspector.classList.remove('collapsed');
+          reopen.classList.remove('visible');
+        });
+
+        const copyBtn = document.getElementById('btn-copy-json');
+        copyBtn.addEventListener('click', () => {
+          this.copyTextToClipboard(JSON.stringify(this.cfg, null, 2));
+          copyBtn.textContent = 'Copied!';
+          this.showToast('Copied V2.2 Config JSON!');
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy V2.2 Config JSON';
+          }, 1600);
+        });
+
+        document.getElementById('btn-reset').addEventListener('click', () => {
+          this.cfg = { ...MOONLIT_RUINS_DEFAULT };
+          presetBtns.forEach((b) => b.classList.toggle('active', b.dataset.preset === 'moonlit_ruins'));
+          this.syncControls();
+          this.applyConfigToShaders();
+          this.showToast('Reset to Moonlit Ruins Defaults');
+        });
+      }
+
+      syncControls() {
+        for (const [key, ctrl] of Object.entries(this.controls)) {
+          const val = this.cfg[key];
+          if (ctrl.type === 'range') {
+            ctrl.input.value = String(val);
+            ctrl.val.textContent = ctrl.fmt(val);
+          } else if (ctrl.type === 'select') {
+            ctrl.input.value = val;
+          } else if (ctrl.type === 'color') {
+            ctrl.input.value = val;
+            ctrl.hex.textContent = val;
+          }
+        }
+      }
+
+      setAutoPatrol(enabled) {
+        this.autoPatrol = enabled;
+        this.patrolBtn.textContent = `Auto-Patrol: ${enabled ? 'ON' : 'OFF'}`;
+        this.patrolBtn.classList.toggle('active', enabled);
+      }
+
+      copyTextToClipboard(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+        } catch (err) {
+          console.error('Copy failed:', err);
+        }
+        document.body.removeChild(ta);
+      }
+
+      showToast(msg) {
+        this.toastEl.textContent = msg;
+        this.toastEl.classList.add('show');
+        clearTimeout(this.toastTimer);
+        this.toastTimer = setTimeout(() => this.toastEl.classList.remove('show'), 1800);
+      }
+
+      bindInputs() {
+        const mapKey = (e) => {
+          const k = e.key.toLowerCase();
+          if (k === 'w' || k === 'arrowup') return 'w';
+          if (k === 's' || k === 'arrowdown') return 's';
+          if (k === 'a' || k === 'arrowleft') return 'a';
+          if (k === 'd' || k === 'arrowright') return 'd';
+          return null;
+        };
+
+        window.addEventListener('keydown', (e) => {
+          if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+          if (e.code === 'Space') {
+            e.preventDefault();
+            this.triggerDashOrSplash();
+            return;
+          }
+          const mapped = mapKey(e);
+          if (mapped) {
+            this.keys[mapped] = true;
+            if (this.autoPatrol) {
+              this.setAutoPatrol(false);
+              this.showToast('Manual WASD Control Active');
+            }
+          }
+        });
+
+        window.addEventListener('keyup', (e) => {
+          const mapped = mapKey(e);
+          if (mapped) this.keys[mapped] = false;
+        });
+
+        // Mobile Touch Pad
+        document.querySelectorAll('#touch-pad button[data-key]').forEach((btn) => {
+          const k = btn.dataset.key;
+          const down = (e) => {
+            e.preventDefault();
+            if (k === 'space') {
+              this.triggerDashOrSplash();
+              return;
+            }
+            this.keys[k] = true;
+            if (this.autoPatrol) this.setAutoPatrol(false);
+          };
+          const up = (e) => {
+            e.preventDefault();
+            if (k !== 'space') this.keys[k] = false;
+          };
+          btn.addEventListener('touchstart', down, { passive: false });
+          btn.addEventListener('touchend', up, { passive: false });
+          btn.addEventListener('touchcancel', up, { passive: false });
+          btn.addEventListener('mousedown', down);
+          btn.addEventListener('mouseup', up);
+          btn.addEventListener('mouseleave', up);
+        });
+
+        // RMB Orbit, Scroll Zoom & Click Splash in Water
+        this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+        let rmbDrag = false;
+        let prevX = 0, prevY = 0;
+
+        this.canvas.addEventListener('mousedown', (e) => {
+          if (e.button === 2 || e.button === 1) {
+            rmbDrag = true;
+            prevX = e.clientX;
+            prevY = e.clientY;
+          } else if (e.button === 0 && riverSDF(this.playerPos.x, this.playerPos.z) < 0.25) {
+            this.triggerDashOrSplash();
+          }
+        });
+
+        window.addEventListener('mousemove', (e) => {
+          const over = e.target === this.canvas;
+          this.crosshairEl.style.opacity = over ? '1' : '0';
+          this.crosshairEl.style.left = `${e.clientX}px`;
+          this.crosshairEl.style.top = `${e.clientY}px`;
+
+          if (rmbDrag) {
+            const dx = e.clientX - prevX;
+            const dy = e.clientY - prevY;
+            prevX = e.clientX;
+            prevY = e.clientY;
+            this.camState.targetYaw -= dx * 0.0065;
+            this.camState.targetPitch = Math.max(0.38, Math.min(1.18, this.camState.targetPitch + dy * 0.005));
+          }
+        });
+
+        window.addEventListener('mouseup', () => { rmbDrag = false; });
+
+        this.canvas.addEventListener('wheel', (e) => {
+          e.preventDefault();
+          const step = Math.sign(e.deltaY) * 1.1;
+          this.camState.targetDistance = Math.max(8.2, Math.min(24.5, this.camState.targetDistance + step));
+        }, { passive: false });
+      }
+
+      loop(now) {
+        const rawDt = (now - this.lastTime) / 1000;
+        this.lastTime = now;
+        const dt = Math.min(rawDt, 0.05);
+        this.elapsed += dt;
+        this.sharedUniforms.uTime.value = this.elapsed;
+
+        this.updateKnight(dt);
+        this.updateCamera(dt);
+        this.renderFrame();
+
+        this.fpsAccum += rawDt;
+        this.fpsFrames++;
+        if (this.fpsAccum >= 0.4) {
+          this.fpsBadge.textContent = `${Math.round(this.fpsFrames / this.fpsAccum)} FPS`;
+          this.fpsAccum = 0;
+          this.fpsFrames = 0;
+        }
+
+        requestAnimationFrame(this.loop);
+      }
+    }
+
+    window.addEventListener('load', () => {
+      try {
+        new EngineV21Sandbox();
+      } catch (err) {
+        console.error('Engine V2.1 initialization failed:', err);
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { V2_RENDER_DEFAULTS } from '../rendering/V2RenderConfig';
 
 /**
  * Live-editable palette for a level. Every field is a hex string so the
@@ -32,6 +33,8 @@ export interface LevelTheme {
   sunIntensity: number;
   /** Hemisphere fill intensity. */
   skyFillIntensity: number;
+  /** Optional HemisphereLight ground-bounce colour (falls back to palette.groundColor). */
+  hemiGroundColor?: string;
   /** Offset of the key light from the player (kept low for a grazing golden hour). */
   sunPosition: { x: number; y: number; z: number };
   hasWater: boolean;
@@ -46,22 +49,29 @@ export interface LevelTheme {
   groundTint: { r: number; g: number; b: number };
 }
 
+const ACT1_LIGHT_RAD = (V2_RENDER_DEFAULTS.keyLightAngle * Math.PI) / 180;
+
 export const ACT1_THEME: LevelTheme = {
   id: 'act1_harbor',
   palette: {
-    foliageBase: '#09630d',
-    foliageTip: '#665a23',
-    sunColor: '#e2eeff',
-    skyFillColor: '#acd3ff',
-    groundColor: '#ffb100',
-    asciiVoidColor: '#1b204a',
-    bloomTint: '#9528ff',
-    waterColor: '#9891ff',
-    structureColor: '#ffdd41',
+    foliageBase: V2_RENDER_DEFAULTS.grassBaseColor,
+    foliageTip: V2_RENDER_DEFAULTS.grassTipColor,
+    sunColor: V2_RENDER_DEFAULTS.overallLightColor,
+    skyFillColor: V2_RENDER_DEFAULTS.ambientTintColor,
+    groundColor: V2_RENDER_DEFAULTS.groundColor,
+    asciiVoidColor: '#060a10',
+    bloomTint: '#cfe2ff',
+    waterColor: '#3b5c7a',
+    structureColor: '#c8d6e6',
   },
-  sunIntensity: 3.0,
-  skyFillIntensity: 0.34,
-  sunPosition: { x: -16, y: 28, z: 16 },
+  sunIntensity: V2_RENDER_DEFAULTS.keyLightIntensity,
+  skyFillIntensity: 0.68,
+  hemiGroundColor: '#1c2a33',
+  sunPosition: {
+    x: Math.sin(ACT1_LIGHT_RAD) * 24,
+    y: 20,
+    z: Math.cos(ACT1_LIGHT_RAD) * 24,
+  },
   hasWater: true,
   weatherMode: 'rain',
   foliageHeightScale: 1.0,

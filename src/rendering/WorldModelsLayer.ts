@@ -4,6 +4,7 @@ import { AssetRegistry } from '../data/AssetRegistry';
 import type { ColliderSpec, EntityKind } from '../data/levelTypes';
 import { setLightShrinePurified as applyShrinePurified } from './Progression';
 import { disposeModelTree, setCastShadow, setReceiveShadow } from './modelUtils';
+import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
 
 /** Fixed reusable pool of warm/toxic point lights shared by the whole world. */
 const POOL_SIZE = 6;
@@ -58,6 +59,7 @@ export class WorldModelsLayer implements IRenderLayer {
 
   private readonly pool: THREE.PointLight[] = [];
   private readonly poolIntensity: number[] = [];
+  private readonly poolOwners: Array<LightSource | null> = [];
 
   constructor(placements: WorldModelPlacement[]) {
     this.object3D.userData.isWorldReflection = true;
@@ -67,8 +69,10 @@ export class WorldModelsLayer implements IRenderLayer {
       // Always visible so the WebGL point-light count (and therefore the shader
       // program) stays constant; unused slots simply fade to intensity 0.
       light.visible = true;
+      light.castShadow = false;
       this.pool.push(light);
       this.poolIntensity.push(0);
+      this.poolOwners.push(null);
       this.object3D.add(light);
     }
 
@@ -82,8 +86,13 @@ export class WorldModelsLayer implements IRenderLayer {
     this.entries = [];
     this.highlightId = null;
 
-    // Re-add the light pool (it was cleared above).
-    for (const light of this.pool) this.object3D.add(light);
+    // Re-add the light pool (it was cleared above) and reset slot ownership.
+    for (let i = 0; i < this.pool.length; i++) {
+      this.poolOwners[i] = null;
+      this.poolIntensity[i] = 0;
+      this.pool[i].intensity = 0;
+      this.object3D.add(this.pool[i]);
+    }
 
     for (const placement of placements) {
       const entry = this.buildEntry(placement);
@@ -190,18 +199,44 @@ export class WorldModelsLayer implements IRenderLayer {
 
     candidates.sort((a, b) => a.distSq - b.distSq);
     const top = candidates.slice(0, POOL_SIZE);
+    const topBySource = new Map<LightSource, { source: LightSource; factor: number }>();
+    for (const c of top) topBySource.set(c.source, c);
+
+    // Keep persistent slot assignments for sources that remain in the active set so
+    // walking past multi-window cottages never teleports PointLights between slots.
+    const assigned = new Set<LightSource>();
+    for (let i = 0; i < POOL_SIZE; i++) {
+      const owner = this.poolOwners[i];
+      if (owner && topBySource.has(owner)) {
+        assigned.add(owner);
+      } else {
+        this.poolOwners[i] = null;
+      }
+    }
+
+    const unassigned = top.filter((c) => !assigned.has(c.source));
+    let nextUnassigned = 0;
+    const fadeK = 1 - Math.exp(-8 * dt);
 
     for (let i = 0; i < POOL_SIZE; i++) {
       const light = this.pool[i];
-      const candidate = top[i];
+      let owner = this.poolOwners[i];
+      if (!owner && nextUnassigned < unassigned.length) {
+        owner = unassigned[nextUnassigned++].source;
+        this.poolOwners[i] = owner;
+        // Start newly claimed slots smoothly from zero so they fade in without popping.
+        this.poolIntensity[i] = 0;
+        light.color.copy(owner.color);
+        light.distance = owner.distance;
+        light.position.set(owner.x, owner.h, -owner.y);
+      }
 
-      const target = candidate ? candidate.source.intensity * candidate.factor : 0;
-      // Smoothly fade between reassignments so a light never pops on/off.
-      const k = 1 - Math.exp(-8 * dt);
-      this.poolIntensity[i] += (target - this.poolIntensity[i]) * k;
+      const active = owner ? topBySource.get(owner) : undefined;
+      const target = active ? active.source.intensity * active.factor : 0;
+      this.poolIntensity[i] += (target - this.poolIntensity[i]) * fadeK;
 
-      if (candidate) {
-        const s = candidate.source;
+      if (active) {
+        const s = active.source;
         light.color.copy(s.color);
         light.distance = s.distance;
         light.position.set(s.x, s.h, -s.y);
@@ -235,7 +270,7 @@ export class WorldModelsLayer implements IRenderLayer {
     model.rotation.y = placement.rotation ?? 0;
     setCastShadow(model, true);
     setReceiveShadow(model, true);
-    liftWorldModelMaterials(model, placement.kind);
+    liftWorldModelMaterials(model, placement.kind, placement.assetId);
     cacheStructuralBaseColors(model);
 
     return {
@@ -306,10 +341,53 @@ function collectEmissiveSources(model: THREE.Group, maxCount: number): LightSour
  * the dark walls. Pitched roofs and tree canopies stop receiving shadows so
  * they cast crisp ground shadows without self-shadowing themselves black.
  */
-function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind): void {
+const WOOD_ASSET_IDS = new Set<string>([
+  'village_dock',
+  'fishing_boat',
+  'alley_barricade',
+  'prop_drying_fish_rack',
+  'prop_barrels_crates',
+  'prop_corrupted_reeds',
+  'great_sunset_tree',
+]);
+
+function chooseWorldNormalKind(kind: EntityKind, assetId: string): {
+  normalKind: ProceduralNormalKind;
+  normalScale: number;
+} {
+  if (kind === 'boulder') return { normalKind: 'rock', normalScale: 1.95 };
+  if (kind === 'tree' || assetId === 'great_sunset_tree') {
+    return { normalKind: 'bark', normalScale: 1.95 };
+  }
+  if (kind === 'npc') return { normalKind: 'armor', normalScale: 0.75 };
+  if (WOOD_ASSET_IDS.has(assetId)) return { normalKind: 'bark', normalScale: 1.65 };
+  return { normalKind: 'stone', normalScale: 1.85 };
+}
+
+function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: string): void {
+  const { normalKind, normalScale } = chooseWorldNormalKind(kind, assetId);
+  const isNpc = kind === 'npc';
+
   model.traverse((node) => {
     if (!(node instanceof THREE.Mesh)) return;
     const mat = node.material;
+    const geo = node.geometry;
+
+    // Tree canopies (hero pine / oak foliage; never translucent great_sunset_tree overhead branches).
+    const isTranslucentCanopy =
+      node.userData.skipDepthPrepass === true ||
+      (mat instanceof THREE.Material && mat.transparent && mat.opacity < 0.85);
+    const canopy =
+      !isTranslucentCanopy &&
+      (geo instanceof THREE.ConeGeometry || geo instanceof THREE.DodecahedronGeometry) &&
+      node.position.y > 1.0 &&
+      (kind === 'tree' && assetId !== 'tree_wilted');
+
+    // Pitched roof planes on cottages, boathouses and dock awnings.
+    const pitchedRoof =
+      geo instanceof THREE.BoxGeometry &&
+      (Math.abs(node.rotation.x) > 0.25 || Math.abs(node.rotation.z) > 0.25);
+    if (canopy || pitchedRoof) node.receiveShadow = false;
 
     if (mat instanceof THREE.MeshStandardMaterial) {
       if (node.userData.isEmissive) {
@@ -318,30 +396,32 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind): void {
           mat.emissive.setHex(0xffaa22);
           mat.emissiveIntensity = 3.2;
         }
-      } else {
+      } else if (!isStructuralEmissive(mat, node) && !isTranslucentCanopy) {
         // Lift only the bright stone / plaster / roof-trim albedos; leave the
         // dark walls, timber and roof slate in deep shadow.
         const hsl = { h: 0, s: 0, l: 0 };
         mat.color.getHSL(hsl);
         if (hsl.l > 0.4) {
-          // Bright stone / plaster / roof-trim reads silver-slate: lift the
-          // lightness and pull a touch of saturation out so lit masonry reads
-          // crisp against the pitch-black shadow faces.
           mat.color.offsetHSL(0, -0.05, 0.1);
         }
-      }
-    }
 
-    const geo = node.geometry;
-    // Tree canopies (hero pine / oak / wilted foliage).
-    const canopy =
-      (geo instanceof THREE.ConeGeometry || geo instanceof THREE.DodecahedronGeometry) &&
-      node.position.y > 1.0;
-    // Pitched roof planes on cottages, boathouses and dock awnings.
-    const pitchedRoof =
-      geo instanceof THREE.BoxGeometry &&
-      (Math.abs(node.rotation.x) > 0.25 || Math.abs(node.rotation.z) > 0.25);
-    if (canopy || pitchedRoof) node.receiveShadow = false;
+        // Apply V2.2 procedural normal map + outer-edge darkening + sky-bounce backside fill
+        // + decoupled player proximity aura (skipping all emissive & translucent meshes).
+        applyV2SurfacePatch(mat, {
+          normalKind,
+          normalScale: canopy ? 0.95 : normalScale,
+          isCharacter: isNpc,
+          isTreeCanopy: canopy,
+        });
+      }
+    } else if (mat instanceof THREE.MeshPhongMaterial && !node.userData.isEmissive && !isTranslucentCanopy) {
+      applyV2SurfacePatch(mat, {
+        normalKind,
+        normalScale,
+        isCharacter: isNpc,
+        isTreeCanopy: false,
+      });
+    }
   });
 }
 
