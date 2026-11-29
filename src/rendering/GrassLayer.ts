@@ -88,6 +88,8 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   attribute float aScale;
   attribute float aPhase;
   attribute float aVariety;
+  attribute float aLean;
+  attribute vec2 aSizeVar;
 
   uniform float uTime;
   uniform vec2 uPlayerPos;
@@ -169,16 +171,27 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
-    // Undulating 2D wind wave flips typographic grass characters between \, |, / (and short ' , shoots).
+    // Gentle undulating wind wave layered on top of each blade's individual resting lean (+/-35 deg).
     float windRate = max(0.15, uWindSpeed) * (0.85 + 0.35 * uSwayAmp);
-    float wave = sin(wrapped.x * 0.42 - wrapped.y * 0.28 - uTime * 2.2 * windRate)
-               + 0.42 * sin(wrapped.x * 0.92 + wrapped.y * 0.65 - uTime * 3.0 * windRate + aPhase);
-    float tilt = clamp(wave * 0.56 * mix(1.0, uSwayAmp, 0.35), -1.0, 1.0);
+    float wave = sin(wrapped.x * 0.42 - wrapped.y * 0.28 - uTime * 2.1 * windRate)
+               + 0.42 * sin(wrapped.x * 0.92 + wrapped.y * 0.65 - uTime * 2.8 * windRate + aPhase);
+    float windAngle = wave * 0.14 * mix(0.70, uSwayAmp, 0.50);
+    float totalAngle = aLean + windAngle;
 
-    if (aVariety > 0.87) {
-      vGlyphIdx = tilt < 0.0 ? 3.0 : 4.0; // crisp micro shoots ' and ,
+    // Assign stable per-blade typographic glyph based on resting lean + variety (zero wind-popping)
+    // and adjust quad rotation so slanted glyphs (\ and /) never double-lean past natural angles.
+    float rotAngle = totalAngle;
+    if (aVariety > 0.85) {
+      vGlyphIdx = aLean < 0.0 ? 3.0 : 4.0; // crisp micro shoots ' and ,
+      rotAngle = totalAngle * 0.48;
+    } else if (aVariety < 0.34 && aLean < -0.22) {
+      vGlyphIdx = 0.0; // \
+      rotAngle = totalAngle * 0.42;
+    } else if (aVariety < 0.34 && aLean > 0.22) {
+      vGlyphIdx = 2.0; // /
+      rotAngle = totalAngle * 0.42;
     } else {
-      vGlyphIdx = tilt < -0.22 ? 0.0 : (tilt > 0.22 ? 2.0 : 1.0); // \, |, /
+      vGlyphIdx = 1.0; // | rotated smoothly across the full +/-35 deg range
     }
 
     // Darken under tree / building shadow footprints, then gently lift via player local aura.
@@ -199,29 +212,36 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     vec2 pushDir = distP > 0.001 ? normalize(toBlade) : vec2(1.0, 0.0);
     vec2 push2D = pushDir * pushMask * 0.36 * uv.y;
 
-    // Tightly woven screen-aligned typographic blade scaling (+ Level 2 tall wheat height/sway).
-    float packWidth = mix(0.94, 1.14, clamp((uGrassPacking - 0.5) / 2.0, 0.0, 1.0));
+    // Organic height/width variation + camera-aligned root-pivoted lean rotation.
+    float packWidth = mix(0.92, 1.12, clamp((uGrassPacking - 0.5) / 3.0, 0.0, 1.0));
     float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
     float wheatWidthBoost = mix(1.0, 1.16, clamp(uHeightScale - 1.0, 0.0, 1.0));
-    float scaleX = fineScale * wheatWidthBoost * visibleScale;
-    float scaleY = fineScale * uHeightScale * visibleScale;
-    float lateralSway = wave * 0.075 * max(0.0, uSwayAmp - 0.6) * uv.y * visibleScale;
+    float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * uHeightScale * visibleScale;
+
+    float ca = cos(rotAngle);
+    float sa = sin(rotAngle);
+    float lx = position.x * scaleX;
+    float ly = position.y * scaleY;
+    float rx = lx * ca + ly * sa;
+    float ry = -lx * sa + ly * ca;
 
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 anchor = vec3(wrapped.x + push2D.x, 0.0, -(wrapped.y + push2D.y));
-    vec3 worldPos = anchor + camRight * (position.x * scaleX + lateralSway) + camUp * (position.y * scaleY);
+    vec3 worldPos = anchor + camRight * rx + camUp * ry;
 
     // Root-to-tip grass palette tinted by overall scene light & ambient shadow fill.
-    vec3 lightMul = mix(vec3(1.0), uOverallLightColor, 0.58);
-    vec3 ambShadow = mix(uBaseColor, uAmbientTintColor * 0.45, 0.28);
-    vec3 rootCol = ambShadow * (0.72 + 0.28 * liftedShadow);
-    vec3 tipCol  = uTipColor * lightMul * (0.45 + 0.72 * liftedShadow);
+    vec3 lightMul = mix(vec3(1.0), uOverallLightColor, 0.55);
+    vec3 ambShadow = mix(uBaseColor, uAmbientTintColor * 0.35, 0.22);
+    vec3 rootCol = ambShadow * (0.68 + 0.32 * liftedShadow);
+    vec3 tipCol  = uTipColor * lightMul * (0.48 + 0.74 * liftedShadow);
 
-    float waveSheen = smoothstep(0.15, 0.92, tilt * 0.5 + 0.5) * 0.22 * liftedShadow;
-    float glyphVar = 0.84 + 0.32 * aVariety;
+    float tiltSheen = clamp(totalAngle * 0.75 + 0.5, 0.0, 1.0);
+    float waveSheen = smoothstep(0.18, 0.92, tiltSheen) * 0.18 * liftedShadow;
+    float glyphVar = 0.80 + 0.36 * aVariety;
     vec3 ink = mix(rootCol, tipCol, clamp(uv.y * 0.85 + 0.15, 0.0, 1.0)) * glyphVar;
-    ink += uOverallLightColor * (waveSheen * 0.20 + pAura * uPlayerAuraIntensity * 0.16);
+    ink += uOverallLightColor * (waveSheen * 0.18 + pAura * uPlayerAuraIntensity * 0.14);
     vColor = ink;
 
     gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
@@ -316,12 +336,12 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     }
 
     float windRate = max(0.15, uWindSpeed) * (0.85 + 0.35 * uSwayAmp);
-    float sway = sin(wrapped.x * 0.52 + uTime * 2.1 * windRate) * 0.06 * uSwayAmp;
-    float tw = 0.80 + 0.28 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.3);
+    float sway = sin(wrapped.x * 0.52 + uTime * 2.1 * windRate) * 0.04 * uSwayAmp;
+    float tw = 0.86 + 0.20 * sin(wrapped.x * 3.7 - wrapped.y * 2.9 + uTime * 2.1);
     vec3 baseCol = mix(uFlowerColor, uFlowerAccentColor, aIsAccent);
     vCol = baseCol * aBright * tw;
 
-    float sc = (1.15 / max(0.6, uGrassFineness)) * visibleScale;
+    float sc = (1.0 / max(0.6, uGrassFineness)) * visibleScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 anchor = vec3(wrapped.x, 0.03 * uHeightScale, -wrapped.y);
@@ -341,7 +361,7 @@ const FLOWER_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec2 atlasUv = vec2((vGlyph + vUv.x) / uGlyphCount, vUv.y);
     float a = texture2D(uGlyphTex, atlasUv).a;
-    if (a < 0.42) discard;
+    if (a < 0.46) discard;
     gl_FragColor = vec4(vCol, 1.0);
   }
 `;
@@ -363,23 +383,29 @@ export class GrassLayer implements IRenderLayer {
   private readonly flowerMaterial: THREE.ShaderMaterial;
   private readonly maxPlaced: number;
 
-  constructor(terrain: TerrainGrid, options: GrassOptions = {}, count = 87400, areaSize = GRASS_RING) {
+  constructor(terrain: TerrainGrid, options: GrassOptions = {}, count = 180000, areaSize = GRASS_RING) {
     const cfg = options.config ?? V2_RENDER_DEFAULTS;
     const atlas = buildTypographicFoliageAtlas();
     this.foliageAtlas = atlas.texture;
 
-    // 1. Typographic Grass Blades (\ | / ' ,)
-    const baseQuad = new THREE.PlaneGeometry(0.23, 0.38);
+    // Ensure a generous instanced blade pool so grassPacking scales real visible density
+    // without hitting an early cap, even if a caller passes a legacy count.
+    const totalBlades = Math.max(count, 180000);
+
+    // 1. Typographic Grass Blades (\ | / ' ,) clustered into organic multi-angle tufts
+    const baseQuad = new THREE.PlaneGeometry(0.22, 0.37);
     baseQuad.translate(0, 0.18, 0);
     this.grassGeo = new THREE.InstancedBufferGeometry();
     this.grassGeo.index = baseQuad.index;
     this.grassGeo.attributes.position = baseQuad.attributes.position;
     this.grassGeo.attributes.uv = baseQuad.attributes.uv;
 
-    const offsets = new Float32Array(count * 3);
-    const scales = new Float32Array(count);
-    const phases = new Float32Array(count);
-    const varieties = new Float32Array(count);
+    const offsets = new Float32Array(totalBlades * 3);
+    const scales = new Float32Array(totalBlades);
+    const phases = new Float32Array(totalBlades);
+    const varieties = new Float32Array(totalBlades);
+    const leans = new Float32Array(totalBlades);
+    const sizeVars = new Float32Array(totalBlades * 2);
 
     let seed = 2026;
     const rand = (): number => {
@@ -387,26 +413,99 @@ export class GrassLayer implements IRenderLayer {
       return (seed - 1) / 2147483646;
     };
 
-    for (let i = 0; i < count; i++) {
-      const gx = (rand() - 0.5) * areaSize;
-      const gy = (rand() - 0.5) * areaSize;
-      offsets[i * 3 + 0] = gx;
-      offsets[i * 3 + 1] = 0.0;
-      offsets[i * 3 + 2] = -gy;
-      scales[i] = 0.74 + rand() * 0.54;
-      phases[i] = rand() * Math.PI * 2;
-      varieties[i] = rand();
+    // Seamless periodic 2D value noise over [0, areaSize) so clumped tufts wrap cleanly across the 56x56 ring.
+    const periodicHash = (ix: number, iy: number, period: number, salt: number): number => {
+      const wx = ((ix % period) + period) % period;
+      const wy = ((iy % period) + period) % period;
+      const h = Math.sin(wx * 127.1 + wy * 311.7 + salt * 74.7) * 43758.5453123;
+      return h - Math.floor(h);
+    };
+    const periodicNoise = (x: number, y: number, period: number, salt: number): number => {
+      const u = ((x / areaSize) + 0.5) * period;
+      const v = ((y / areaSize) + 0.5) * period;
+      const ix = Math.floor(u);
+      const iy = Math.floor(v);
+      const fx = u - ix;
+      const fy = v - iy;
+      const sx = fx * fx * (3 - 2 * fx);
+      const sy = fy * fy * (3 - 2 * fy);
+      const n00 = periodicHash(ix, iy, period, salt);
+      const n10 = periodicHash(ix + 1, iy, period, salt);
+      const n01 = periodicHash(ix, iy + 1, period, salt);
+      const n11 = periodicHash(ix + 1, iy + 1, period, salt);
+      const nx0 = n00 + (n10 - n00) * sx;
+      const nx1 = n01 + (n11 - n01) * sx;
+      return nx0 + (nx1 - nx0) * sy;
+    };
+    const smoothstep = (e0: number, e1: number, x: number): number => {
+      const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+      return t * t * (3 - 2 * t);
+    };
+    const sampleClumpDensity = (x: number, y: number): number => {
+      const n1 = periodicNoise(x, y, 14, 1); // ~4.0 unit meadow mounds & dark pockets
+      const n2 = periodicNoise(x, y, 28, 2); // ~2.0 unit medium tufts
+      const n3 = periodicNoise(x, y, 42, 3); // ~1.3 unit tight tuft cores
+      const fbm = n1 * 0.50 + n2 * 0.35 + n3 * 0.15;
+      return 0.04 + 0.96 * smoothstep(0.34, 0.70, fbm);
+    };
+    const wrapCoord = (c: number): number => {
+      const half = areaSize * 0.5;
+      return ((((c + half) % areaSize) + areaSize) % areaSize) - half;
+    };
+
+    const maxLeanRad = (35 * Math.PI) / 180;
+    let idx = 0;
+    while (idx < totalBlades) {
+      // Pick a clump-biased anchor via rejection sampling so dense tufts leave small near-black pockets.
+      let cx = (rand() - 0.5) * areaSize;
+      let cy = (rand() - 0.5) * areaSize;
+      let clump = sampleClumpDensity(cx, cy);
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (rand() < clump) break;
+        cx = (rand() - 0.5) * areaSize;
+        cy = (rand() - 0.5) * areaSize;
+        clump = sampleClumpDensity(cx, cy);
+      }
+
+      // ~55% of placements spawn tight 3-6 blade fanning micro-tufts; rest scatter organically inside clumps.
+      const tuftCount = rand() < 0.55 ? 3 + Math.floor(rand() * 4) : 1;
+      for (let k = 0; k < tuftCount && idx < totalBlades; k++) {
+        const spread = tuftCount > 1 ? 0.16 : 0.0;
+        const ox = tuftCount > 1 ? (rand() - 0.5) * 2.0 * spread : 0.0;
+        const oy = tuftCount > 1 ? (rand() - 0.5) * 2.0 * spread : 0.0;
+        const gx = wrapCoord(cx + ox);
+        const gy = wrapCoord(cy + oy);
+
+        offsets[idx * 3 + 0] = gx;
+        offsets[idx * 3 + 1] = 0.0;
+        offsets[idx * 3 + 2] = -gy;
+
+        // Taller in dense tuft centers, shorter at tuft edges.
+        const tuftHeightBoost = 0.80 + 0.34 * clump;
+        scales[idx] = (0.72 + rand() * 0.52) * tuftHeightBoost;
+        phases[idx] = rand() * Math.PI * 2;
+        varieties[idx] = rand();
+
+        // Randomized resting lean within +/-35 deg; micro-tuft blades fan outward from their shared center.
+        const fanBias = tuftCount > 1 ? (ox / Math.max(0.04, spread)) * 0.45 : 0.0;
+        const rawLean = (rand() * 2.0 - 1.0) * 0.85 + fanBias;
+        leans[idx] = Math.max(-maxLeanRad, Math.min(maxLeanRad, rawLean * maxLeanRad));
+
+        // Independent width and height variation to break any parallel-stick uniformity.
+        sizeVars[idx * 2 + 0] = 0.78 + rand() * 0.44;
+        sizeVars[idx * 2 + 1] = 0.72 + rand() * 0.58;
+        idx++;
+      }
     }
 
     this.grassGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(offsets, 3));
     this.grassGeo.setAttribute('aScale', new THREE.InstancedBufferAttribute(scales, 1));
     this.grassGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
     this.grassGeo.setAttribute('aVariety', new THREE.InstancedBufferAttribute(varieties, 1));
-    this.maxPlaced = count;
-    this.grassGeo.instanceCount = Math.max(
-      500,
-      Math.floor(count * Math.min(1.0, cfg.grassPacking / 2.5)),
-    );
+    this.grassGeo.setAttribute('aLean', new THREE.InstancedBufferAttribute(leans, 1));
+    this.grassGeo.setAttribute('aSizeVar', new THREE.InstancedBufferAttribute(sizeVars, 2));
+    this.maxPlaced = totalBlades;
+    this.grassGeo.instanceCount = this.computeInstanceCount(cfg.grassPacking);
 
     const darkSpotUniforms = new Float32Array(MAX_DARK_SPOTS * 4);
     const cullUniforms = new Float32Array(MAX_EXCLUSIONS * 4);
@@ -457,10 +556,10 @@ export class GrassLayer implements IRenderLayer {
     this.mesh.frustumCulled = false;
     this.object3D.add(this.mesh);
 
-    // 2. Crisp Monospace Wildflowers & Dewdrops (o, *, ·)
-    const flowerCount = Math.floor(count * 0.025);
-    const fQuad = new THREE.PlaneGeometry(0.19, 0.22);
-    fQuad.translate(0, 0.22, 0);
+    // 2. Tiny Pinpoint Wildflowers & Dewdrops (o, *, ·) — shrunk ~55% to crisp silver-white pinpoints
+    const flowerCount = 2200;
+    const fQuad = new THREE.PlaneGeometry(0.086, 0.10);
+    fQuad.translate(0, 0.16, 0);
     this.flowerGeo = new THREE.InstancedBufferGeometry();
     this.flowerGeo.index = fQuad.index;
     this.flowerGeo.attributes.position = fQuad.attributes.position;
@@ -472,26 +571,45 @@ export class GrassLayer implements IRenderLayer {
     const fBright = new Float32Array(flowerCount);
 
     const warm = options.warmWildflowers === true;
-    const accentChance = warm ? 0.55 : 0.15;
+    // Keep Level 2 warm poppies intact; Level 1 uses only very rare (3%) subtle accent specks.
+    const accentChance = warm ? 0.55 : 0.03;
 
-    for (let i = 0; i < flowerCount; i++) {
-      const fx = (rand() - 0.5) * areaSize;
-      const fy = (rand() - 0.5) * areaSize;
-      fOffsets[i * 3 + 0] = fx;
-      fOffsets[i * 3 + 1] = 0.03;
-      fOffsets[i * 3 + 2] = -fy;
+    // Stratified jittered grid biased into grass tufts prevents overlapping blurry double-dots.
+    const gridSide = Math.ceil(Math.sqrt(flowerCount));
+    const cellStep = areaSize / gridSide;
+    let fPlaced = 0;
+    for (let gyi = 0; gyi < gridSide && fPlaced < flowerCount; gyi++) {
+      for (let gxi = 0; gxi < gridSide && fPlaced < flowerCount; gxi++) {
+        let fx = -areaSize * 0.5 + (gxi + 0.18 + rand() * 0.64) * cellStep;
+        let fy = -areaSize * 0.5 + (gyi + 0.18 + rand() * 0.64) * cellStep;
+        if (sampleClumpDensity(fx, fy) < 0.28) {
+          // Nudge once toward a nearby grass tuft so pinpoints sit in foliage rather than dark pockets.
+          fx = wrapCoord(fx + (rand() - 0.5) * cellStep * 1.2);
+          fy = wrapCoord(fy + (rand() - 0.5) * cellStep * 1.2);
+        }
 
-      const rt = rand();
-      fGlyph[i] = rt < 0.36 ? 5.0 : rt < 0.72 ? 6.0 : 7.0; // o, *, ·
-      fAccent[i] = rand() < accentChance ? 1.0 : 0.0;
-      fBright[i] = 0.84 + rand() * 0.42;
+        fOffsets[fPlaced * 3 + 0] = fx;
+        fOffsets[fPlaced * 3 + 1] = 0.03;
+        fOffsets[fPlaced * 3 + 2] = -fy;
+
+        const rt = rand();
+        if (warm) {
+          fGlyph[fPlaced] = rt < 0.36 ? 5.0 : rt < 0.72 ? 6.0 : 7.0;
+        } else {
+          // Level 1: mostly crisp pinpoint · and tiny o dewdrops, with sparse tiny * specks.
+          fGlyph[fPlaced] = rt < 0.52 ? 7.0 : rt < 0.84 ? 5.0 : 6.0;
+        }
+        fAccent[fPlaced] = rand() < accentChance ? 1.0 : 0.0;
+        fBright[fPlaced] = 0.86 + rand() * 0.34;
+        fPlaced++;
+      }
     }
 
     this.flowerGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(fOffsets, 3));
     this.flowerGeo.setAttribute('aGlyph', new THREE.InstancedBufferAttribute(fGlyph, 1));
     this.flowerGeo.setAttribute('aIsAccent', new THREE.InstancedBufferAttribute(fAccent, 1));
     this.flowerGeo.setAttribute('aBright', new THREE.InstancedBufferAttribute(fBright, 1));
-    this.flowerGeo.instanceCount = flowerCount;
+    this.flowerGeo.instanceCount = fPlaced;
 
     const defaultFlowerPrimary = warm
       ? new THREE.Color('#f2d27c')
@@ -568,6 +686,11 @@ export class GrassLayer implements IRenderLayer {
     (this.material.uniforms.uAmbientTintColor.value as THREE.Color).copy(ambient);
   }
 
+  private computeInstanceCount(packing: number): number {
+    const t = THREE.MathUtils.clamp(packing / 3.5, 0.08, 1.0);
+    return Math.max(1000, Math.floor(this.maxPlaced * t));
+  }
+
   public setConfig(config: Readonly<V2RenderConfig>): void {
     this.material.uniforms.uWindSpeed.value = config.windSpeed;
     this.material.uniforms.uGrassFineness.value = config.grassFineness;
@@ -579,10 +702,7 @@ export class GrassLayer implements IRenderLayer {
     this.flowerMaterial.uniforms.uWindSpeed.value = config.windSpeed;
     this.flowerMaterial.uniforms.uGrassFineness.value = config.grassFineness;
 
-    this.grassGeo.instanceCount = Math.max(
-      500,
-      Math.floor(this.maxPlaced * Math.min(1.0, config.grassPacking / 2.5)),
-    );
+    this.grassGeo.instanceCount = this.computeInstanceCount(config.grassPacking);
   }
 
   private writeExclusions(material: THREE.ShaderMaterial, exclusions: GrassExclusion[]): void {

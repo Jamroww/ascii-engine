@@ -65,9 +65,10 @@ const BLUR_FRAGMENT_SHADER = /* glsl */ `
 `;
 
 // Multi-Tier V2.2 Compositor:
-// Row 3 Ground (1.5x), Row 2/1 True-ASCII Water (1.75x), Typographic Grass,
-// Quarter-Res Black Bloom Halo, Row 0 World Solids (1x), Row 1 Entity-Locked Characters (2x),
-// Row 4 Micro-ASCII Drifting Fog (2x), plus combat burst & parry flashes.
+// Smooth Dark Floor (unquantized groundRT), 8px World-Locked Water (calm ink + dynamic wakes),
+// Typographic Grass, Quarter-Res Black Bloom Halo, Row 0 World Solids (1x), Row 1 Split-Locked
+// Characters (2x: Player=player-locked, Enemies/NPCs=world-locked), Static 8px Row 0 Mist Overlay,
+// Smooth Unquantized Drifting Fog, plus combat burst & parry flashes.
 const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -89,11 +90,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uWaterCell;
   uniform vec2 uCharCell;
   uniform vec2 uFogCell;
-  uniform vec2 uWorldGridOffset;
-  uniform vec2 uGroundGridOffset;
-  uniform vec2 uWaterGridOffset;
-  uniform vec2 uCharGridOffset;
-  uniform vec2 uFogGridOffset;
+  uniform vec2 uWorldAnchorPx;
+  uniform vec2 uWorldOriginPx;
+  uniform vec2 uCharAnchorPx;
+  uniform vec2 uGroundOriginXZ;
+  uniform vec2 uGroundDxXZ;
+  uniform vec2 uGroundDyXZ;
   uniform vec2 uAtlasGrid;
 
   uniform vec3 uBgColor;
@@ -102,12 +104,39 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uBlackPoint;
   uniform float uBlackBloomStrength;
   uniform float uGlyphSmoothing;
+  uniform float uFogOpacity;
   uniform float uBurstGlow;
   uniform float uParryFlash;
   uniform int uWaterMode; // 1: true-ascii, 0: hybrid smooth
-  uniform int uFogMode;   // 0: micro-ascii, 1: fine-ascii, 2: smooth
+  uniform int uFogMode;   // 0/1: smooth mist + static 8px overlay, 2: smooth mist only
 
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+  float staticHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  float staticNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(staticHash(i), staticHash(i + vec2(1.0, 0.0)), f.x),
+      mix(staticHash(i + vec2(0.0, 1.0)), staticHash(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+
+  float staticFbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; i++) {
+      v += a * staticNoise(p);
+      p *= 2.02;
+      a *= 0.5;
+    }
+    return v;
+  }
 
   vec3 tonemap(vec3 c) {
     c = max(c, vec3(0.0));
@@ -117,6 +146,27 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
   vec2 clampPx(vec2 px) {
     return clamp(px / uResolution, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
+  }
+
+  // Quantize each tier's cell size to exact integer pixels (>= 2px) so grid
+  // boundaries never swim across fractional pixels during movement.
+  vec2 quantizeCell(vec2 rawCell) {
+    return max(vec2(2.0), floor(rawCell + 0.5));
+  }
+
+  // Wrap the world/entity pixel anchor per tier inside the fragment shader so
+  // world, ground, water, fog and characters never share a mismatched modulo.
+  void evalLockedGrid(
+    vec2 anchorPx,
+    vec2 cellSize,
+    out vec2 cellUv,
+    out vec2 cellCenterPx
+  ) {
+    vec2 offset = mod(anchorPx, cellSize);
+    vec2 rel = gl_FragCoord.xy - offset;
+    vec2 cell = floor(rel / cellSize);
+    cellUv = clamp((rel - cell * cellSize) / cellSize, vec2(0.0), vec2(1.0));
+    cellCenterPx = (cell + 0.5) * cellSize + offset;
   }
 
   float sampleGlyphRaw(float rowIdx, float colIdx, vec2 uv) {
@@ -156,61 +206,29 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     // ------------------------------------------------------------
-    // 1. FINE MICRO-ASCII GROUND (Row 3, groundDensity x fine, continuous world-locked)
+    // 1. SMOOTH DARK FLOOR (direct unquantized groundRT composite, bypassing ASCII quantizer)
     // ------------------------------------------------------------
-    vec2 gShifted = gl_FragCoord.xy - uGroundGridOffset;
-    vec2 gCell = floor(gShifted / uGroundCell);
-    vec2 gCellUv = fract(gShifted / uGroundCell);
-    vec2 gBase = gCell * uGroundCell + uGroundCell * 0.5 + uGroundGridOffset;
-    vec2 gOff = uGroundCell * 0.22;
-
-    vec4 gRaw0 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x, -gOff.y)));
-    vec4 gRaw1 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x, -gOff.y)));
-    vec4 gRaw2 = texture2D(uGroundTex, clampPx(gBase + vec2(-gOff.x,  gOff.y)));
-    vec4 gRaw3 = texture2D(uGroundTex, clampPx(gBase + vec2( gOff.x,  gOff.y)));
-    float gCov = (gRaw0.a + gRaw1.a + gRaw2.a + gRaw3.a) * 0.25;
-    vec3 gLin = (gRaw0.rgb + gRaw1.rgb + gRaw2.rgb + gRaw3.rgb) * 0.25;
-
-    // Preserve V2.2 dark earth base on dark ground colors (e.g. Level 1 #0b130f) while
-    // gracefully clamping high-luminance palette inputs (e.g. Level 2 sunset rose).
-    float rawGndLum = dot(uGroundColor, LUMA);
-    vec3 boundedGround = uGroundColor * min(1.0, 0.045 / max(rawGndLum, 1e-4));
-    vec3 groundDarkBase = mix(
-      pow(max(boundedGround, vec3(0.0)), vec3(1.0 / 2.2)) * 0.45,
-      uBgColor,
-      0.35
-    );
-
-    vec3 groundAsciiOut = uBgColor;
-    if (gCov > 0.25) {
-      groundAsciiOut = groundDarkBase;
-      if (uGroundDetail > 0.01) {
-        vec3 gTn = tonemap(gLin * (1.10 + 0.52 * uGroundDetail));
-        float gL = dot(gTn, LUMA);
-        float gMapped = clamp((gL - 0.025) / max(0.32, 0.72 - uGroundDetail * 0.14), 0.0, 1.0);
-        float gAlpha = sampleGlyph(3.0, gMapped, gCellUv, uGroundCell);
-        vec3 gInk = mix(groundDarkBase * 1.55, gTn * (1.05 + 0.28 * uGroundDetail), 0.76);
-        float detailPresence = clamp(uGroundDetail * 0.95, 0.0, 1.0);
-        groundAsciiOut = mix(groundDarkBase, gInk, gAlpha * smoothstep(0.025, 0.13, gL) * detailPresence);
-      }
-    }
+    vec4 groundSample = texture2D(uGroundTex, vUv);
+    vec3 groundSmoothOut = mix(uBgColor, groundSample.rgb, groundSample.a);
 
     // ------------------------------------------------------------
-    // 2. TRUE ASCII RIVER (Row 2 Waves/Wakes + Row 1 Bright Moon/Reflections) OR HYBRID
+    // 2. CALM 8px WORLD-LOCKED ASCII RIVER + SMOOTH MIDNIGHT-SLATE BACKING
     // ------------------------------------------------------------
     vec4 waterBaseSample = texture2D(uWaterBaseTex, vUv);
-    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.15);
+    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.12);
+    bool isWaterPixel = waterBaseSample.a > 0.15;
 
-    vec3 waterVoidBg = mix(vec3(0.003, 0.008, 0.016), uBgColor, 0.35);
-    vec3 waterAsciiOut = waterVoidBg;
+    vec3 waterVoidBg = mix(vec3(0.004, 0.009, 0.017), uBgColor, 0.35);
+    vec3 waterBacking = mix(waterVoidBg, waterSmoothCol * 0.78, 0.82);
+    vec3 waterAsciiOut = waterBacking;
     bool isWaterAsciiCell = false;
 
-    if (uWaterMode == 1) {
-      vec2 waShifted = gl_FragCoord.xy - uWaterGridOffset;
-      vec2 waCell = floor(waShifted / uWaterCell);
-      vec2 waCellUv = fract(waShifted / uWaterCell);
-      vec2 waBase = waCell * uWaterCell + uWaterCell * 0.5 + uWaterGridOffset;
-      vec2 waOff = uWaterCell * 0.22;
+    if (uWaterMode == 1 && isWaterPixel) {
+      vec2 waCellSize = quantizeCell(uWaterCell);
+      vec2 waCellUv;
+      vec2 waBase;
+      evalLockedGrid(uWorldAnchorPx, waCellSize, waCellUv, waBase);
+      vec2 waOff = waCellSize * 0.22;
 
       vec4 wa0 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x, -waOff.y)));
       vec4 wa1 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x, -waOff.y)));
@@ -223,36 +241,36 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       float v3 = step(0.15, wa3.a);
       float vSum = v0 + v1 + v2 + v3;
 
-      if (vSum >= 1.5 && waterBaseSample.a > 0.15) {
-        isWaterAsciiCell = true;
+      isWaterAsciiCell = true;
+      if (vSum >= 1.0) {
         vec3 waLin = (wa0.rgb * v0 + wa1.rgb * v1 + wa2.rgb * v2 + wa3.rgb * v3) / max(vSum, 1.0);
         // Alpha channel encodes glyph row cleanly (1.0 = Row 1 cratered moon / planar reflection,
-        // 0.62 = Row 2 flowing currents & wakes), avoiding luminance-threshold flickering.
+        // 0.62 = Row 2 calm shaded ink & dynamic wakes), avoiding luminance-threshold flickering.
         float maxAlpha = max(max(wa0.a, wa1.a), max(wa2.a, wa3.a));
         bool isHighDetailWater = maxAlpha > 0.85;
 
-        vec3 waTn = tonemap(waLin * (isHighDetailWater ? 1.32 : 1.48));
+        vec3 waTn = tonemap(waLin * (isHighDetailWater ? 1.28 : 1.36));
         float waL = dot(waTn, LUMA);
-        float wBP = isHighDetailWater ? max(0.035, uBlackPoint * 0.65) : 0.030;
+        float wBP = isHighDetailWater ? max(0.035, uBlackPoint * 0.65) : 0.025;
+        float glyphVis = smoothstep(wBP, wBP + 0.045, waL);
 
-        if (waL >= wBP) {
-          float wMapped = clamp((waL - wBP) / max(0.08, 0.88 - wBP), 0.0, 1.0);
+        if (glyphVis > 0.005) {
+          float wMapped = clamp((waL - wBP) / max(0.08, 0.86 - wBP), 0.0, 1.0);
           float wRow = isHighDetailWater ? 1.0 : 2.0;
-          float waGlyph = sampleGlyph(wRow, wMapped, waCellUv, uWaterCell);
+          float waGlyph = sampleGlyph(wRow, wMapped, waCellUv, waCellSize);
           vec3 chroma = waTn / max(max(waTn.r, max(waTn.g, waTn.b)), 0.001);
-          vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.25 : 0.42);
-          fg = mix(fg, vec3(0.95, 0.98, 1.0), smoothstep(0.74, 0.96, waL));
-          fg *= mix(0.32, 1.20, pow(wMapped, 1.05));
-          waterAsciiOut = mix(waterVoidBg, fg, waGlyph);
-        } else {
-          waterAsciiOut = waterVoidBg;
+          vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.24 : 0.34);
+          fg = mix(fg, vec3(0.92, 0.96, 1.0), smoothstep(0.70, 0.95, waL));
+          fg *= mix(0.42, 1.18, pow(wMapped, 1.05));
+          float glyphOpacity = isHighDetailWater ? 0.88 : mix(0.46, 0.92, smoothstep(0.18, 0.65, wMapped));
+          waterAsciiOut = mix(waterBacking, fg, waGlyph * glyphVis * glyphOpacity);
         }
       }
     }
 
     vec3 baseCol = (uWaterMode == 1)
-      ? (isWaterAsciiCell ? waterAsciiOut : groundAsciiOut)
-      : (waterBaseSample.a > 0.15 ? waterSmoothCol : groundAsciiOut);
+      ? (isWaterAsciiCell ? waterAsciiOut : groundSmoothOut)
+      : (isWaterPixel ? waterSmoothCol : groundSmoothOut);
 
     // ------------------------------------------------------------
     // 3. FINE TYPOGRAPHIC GRASS & FLOWERS (\ | / ' , o * ·)
@@ -270,11 +288,11 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     // ------------------------------------------------------------
     // 5. WORLD ASSETS (1x Coarse Ruins/Buildings/Trees on Row 0, Continuous World-Locked)
     // ------------------------------------------------------------
-    vec2 wShifted = gl_FragCoord.xy - uWorldGridOffset;
-    vec2 wCell = floor(wShifted / uWorldCell);
-    vec2 wCellUv = fract(wShifted / uWorldCell);
-    vec2 wBase = wCell * uWorldCell + uWorldCell * 0.5 + uWorldGridOffset;
-    vec2 wOff = uWorldCell * 0.22;
+    vec2 wCellSize = quantizeCell(uWorldCell);
+    vec2 wCellUv;
+    vec2 wBase;
+    evalLockedGrid(uWorldAnchorPx, wCellSize, wCellUv, wBase);
+    vec2 wOff = wCellSize * 0.22;
 
     vec4 wS0 = texture2D(uWorldTex, clampPx(wBase + vec2(-wOff.x, -wOff.y)));
     vec4 wS1 = texture2D(uWorldTex, clampPx(wBase + vec2( wOff.x, -wOff.y)));
@@ -313,7 +331,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       if (wL >= uBlackPoint) {
         float mapped = clamp((wL - uBlackPoint) / max(0.05, 0.92 - uBlackPoint), 0.0, 1.0);
-        float gAlpha = sampleGlyph(0.0, mapped, wCellUv, uWorldCell);
+        float gAlpha = sampleGlyph(0.0, mapped, wCellUv, wCellSize);
         vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
         vec3 fg = mix(wTn, chroma, 0.34);
         fg = mix(fg, vec3(0.96, 0.98, 1.0), smoothstep(0.75, 0.96, wL));
@@ -329,13 +347,40 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // ------------------------------------------------------------
-    // 6. ENTITY-LOCKED 2x FINE CHARACTER ASCII (Row 1, Zero Oscillation!)
+    // 6. SPLIT-LOCKED 2x FINE CHARACTER ASCII (Row 1, Zero Oscillation!)
+    //    Player (charMask.g > 0.75) -> player-locked uCharAnchorPx
+    //    Enemies / NPCs (charMask.g <= 0.75) -> world-locked uWorldAnchorPx
     // ------------------------------------------------------------
-    vec2 cShifted = gl_FragCoord.xy - uCharGridOffset;
-    vec2 cCell = floor(cShifted / uCharCell);
-    vec2 cCellUv = fract(cShifted / uCharCell);
-    vec2 cBase = cCell * uCharCell + uCharCell * 0.5 + uCharGridOffset;
-    vec2 cOff = uCharCell * 0.22;
+    vec2 cCellSize = quantizeCell(uCharCell);
+    vec2 cOff = cCellSize * 0.22;
+
+    vec2 pCellUv;
+    vec2 pBase;
+    evalLockedGrid(uCharAnchorPx, cCellSize, pCellUv, pBase);
+
+    float pMaskG = max(
+      texture2D(uCharMaskTex, clampPx(pBase)).g,
+      max(
+        max(
+          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x, -cOff.y))).g,
+          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x, -cOff.y))).g
+        ),
+        max(
+          texture2D(uCharMaskTex, clampPx(pBase + vec2(-cOff.x,  cOff.y))).g,
+          texture2D(uCharMaskTex, clampPx(pBase + vec2( cOff.x,  cOff.y))).g
+        )
+      )
+    );
+
+    bool isPlayerChar = pMaskG > 0.75;
+    vec2 cCellUv;
+    vec2 cBase;
+    if (isPlayerChar) {
+      cCellUv = pCellUv;
+      cBase = pBase;
+    } else {
+      evalLockedGrid(uWorldAnchorPx, cCellSize, cCellUv, cBase);
+    }
 
     float cMaskPresent = max(
       texture2D(uCharMaskTex, clampPx(cBase)).r,
@@ -369,7 +414,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
       if (cL >= cBP) {
         float mapped = clamp((cL - cBP) / max(0.05, 0.88 - cBP), 0.0, 1.0);
-        float gAlpha = sampleGlyph(1.0, mapped, cCellUv, uCharCell);
+        float gAlpha = sampleGlyph(1.0, mapped, cCellUv, cCellSize);
         vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
         vec3 fg = mix(cTn, chroma, 0.28);
         fg = mix(fg, vec3(1.0), smoothstep(0.68, 0.92, cL));
@@ -383,38 +428,45 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       vec3 vfxTn = tonemap(cSum * 0.25 * 1.45);
       float vfxL = dot(vfxTn, LUMA);
       float mapped = clamp(vfxL, 0.0, 1.0);
-      float gAlpha = sampleGlyph(1.0, mapped, cCellUv, uCharCell);
+      float gAlpha = sampleGlyph(1.0, mapped, cCellUv, cCellSize);
       comp = mix(comp, comp + vfxTn * 1.15, clamp(cAlpha * (0.45 + 0.55 * gAlpha), 0.0, 0.92));
     }
 
     // ------------------------------------------------------------
-    // 7. ULTRA-FINE MICRO-ASCII DRIFTING FOG (Row 4: .:'-~+*)
+    // 7A. STATIC WORLD-LOCKED 8px ASCII MOSS/MIST OVERLAY (Row 0: Q/8/B/0/d/a)
+    //     Non-animated world-space FBM mask — zero glyph flipping or flashing.
     // ------------------------------------------------------------
-    if (uFogMode == 2) {
-      vec4 at = texture2D(uAtmoTex, vUv);
-      float fogAtten = (1.0 - haloDarken * 0.55) * (isSolidChar ? 0.28 : 1.0);
-      comp = mix(comp, at.rgb, at.a * fogAtten);
-    } else {
-      vec2 fShifted = gl_FragCoord.xy - uFogGridOffset;
-      vec2 fCell = floor(fShifted / uFogCell);
-      vec2 fCellUv = fract(fShifted / uFogCell);
-      vec2 fBase = fCell * uFogCell + uFogCell * 0.5 + uFogGridOffset;
-      vec2 fOff = uFogCell * 0.22;
+    bool isMeadow = (!isSolidWorld) && (!isSolidChar) && (!isWaterPixel);
+    if (uFogMode != 2 && isMeadow && uFogOpacity > 0.01) {
+      vec2 mCellSize = quantizeCell(uFogCell);
+      vec2 mCellUv;
+      vec2 mBase;
+      evalLockedGrid(uWorldAnchorPx, mCellSize, mCellUv, mBase);
 
-      vec4 at = (
-        texture2D(uAtmoTex, clampPx(fBase + vec2(-fOff.x, -fOff.y))) +
-        texture2D(uAtmoTex, clampPx(fBase + vec2( fOff.x, -fOff.y))) +
-        texture2D(uAtmoTex, clampPx(fBase + vec2(-fOff.x,  fOff.y))) +
-        texture2D(uAtmoTex, clampPx(fBase + vec2( fOff.x,  fOff.y)))
-      ) * 0.25;
-      if (at.a > 0.025) {
-        float fMapped = clamp(at.a * 1.25, 0.0, 1.0);
-        float fGlyph = sampleGlyph(4.0, fMapped, fCellUv, uFogCell);
-        float fogAtten = (1.0 - haloDarken * 0.45) * (isSolidChar ? 0.22 : 1.0);
-        vec3 fogInk = at.rgb * (0.72 + 0.42 * fMapped);
-        float blendAmt = clamp(at.a * fGlyph * 1.25 * fogAtten, 0.0, 0.88);
-        comp = mix(comp, fogInk, blendAmt);
+      vec2 mNdc = (mBase / uResolution) * 2.0 - 1.0;
+      vec2 mWorldXZ = uGroundOriginXZ + mNdc.x * uGroundDxXZ + mNdc.y * uGroundDyXZ;
+      float mistField = staticFbm(mWorldXZ * 0.11 + vec2(4.2, -3.7));
+      float mistPatch = smoothstep(0.47, 0.75, mistField);
+
+      if (mistPatch > 0.01) {
+        // Integer world-anchored cell index has +/-0.5 safety margin -> glyphs never flip on pan.
+        vec2 mCellId = floor((mBase - uWorldOriginPx) / mCellSize);
+        float colNorm = mix(0.56, 0.86, staticHash(mCellId));
+        float colIdx = floor(colNorm * (uAtlasGrid.x - 1.0) + 0.5);
+        float mGlyph = sampleGlyphAA(0.0, colIdx, mCellUv, mCellSize);
+        float mOpacity = clamp(uFogOpacity / 0.7, 0.0, 1.2) * 0.28 * mistPatch * (1.0 - haloDarken * 0.65);
+        vec3 mistGrey = vec3(0.424, 0.478, 0.510); // #6c7a82 muted cool grey
+        comp = mix(comp, mistGrey, clamp(mGlyph * mOpacity, 0.0, 0.34));
       }
+    }
+
+    // ------------------------------------------------------------
+    // 7B. SMOOTH, UNQUANTIZED DRIFTING FBM MIST (atmoRT, zero micro-ASCII flashing)
+    // ------------------------------------------------------------
+    vec4 at = texture2D(uAtmoTex, vUv);
+    if (at.a > 0.004) {
+      float fogAtten = (1.0 - haloDarken * 0.50) * (isSolidChar ? 0.25 : 1.0);
+      comp = mix(comp, at.rgb, clamp(at.a * fogAtten, 0.0, 0.55));
     }
 
     // Combat feedback pulses: warm Radiant Burst / Flask glow + bright-white Parry flash.
@@ -489,6 +541,8 @@ export interface AsciiPostRenderParams {
   groundObject: THREE.Object3D | null;
   waterObject: THREE.Object3D | null;
   characterObjects: THREE.Object3D[];
+  /** Player root encoded with G=1.0 in charMaskRT (player-locked); all other characterObjects get G=0.5 (world-locked). */
+  playerObject?: THREE.Object3D | null;
   grassScene: THREE.Scene | null;
   atmoScene: THREE.Scene | null;
   weatherScene: THREE.Scene | null;
@@ -528,9 +582,12 @@ export class AsciiPostProcess {
 
   private readonly depthOnlyMaterial: THREE.MeshBasicMaterial;
   private readonly worldSolidMaskMaterial: THREE.MeshBasicMaterial;
-  private readonly charMaskMaterial: THREE.MeshBasicMaterial;
+  private readonly playerCharMaskMaterial: THREE.MeshBasicMaterial;
+  private readonly npcCharMaskMaterial: THREE.MeshBasicMaterial;
 
   private readonly projVec = new THREE.Vector3();
+  private readonly rayNear = new THREE.Vector3();
+  private readonly rayFar = new THREE.Vector3();
   private readonly drawSize = new THREE.Vector2();
   private readonly clearColorScratch = new THREE.Color();
   private readonly skipDepthMeshes: THREE.Object3D[] = [];
@@ -620,14 +677,15 @@ export class AsciiPostProcess {
         uResolution: { value: new THREE.Vector2(1, 1) },
         uWorldCell: { value: new THREE.Vector2(4, 6) },
         uGroundCell: { value: new THREE.Vector2(3, 4) },
-        uWaterCell: { value: new THREE.Vector2(2, 3) },
+        uWaterCell: { value: new THREE.Vector2(8, 11) },
         uCharCell: { value: new THREE.Vector2(2, 3) },
-        uFogCell: { value: new THREE.Vector2(2, 3) },
-        uWorldGridOffset: { value: new THREE.Vector2(0, 0) },
-        uGroundGridOffset: { value: new THREE.Vector2(0, 0) },
-        uWaterGridOffset: { value: new THREE.Vector2(0, 0) },
-        uCharGridOffset: { value: new THREE.Vector2(0, 0) },
-        uFogGridOffset: { value: new THREE.Vector2(0, 0) },
+        uFogCell: { value: new THREE.Vector2(8, 11) },
+        uWorldAnchorPx: { value: new THREE.Vector2(0, 0) },
+        uWorldOriginPx: { value: new THREE.Vector2(0, 0) },
+        uCharAnchorPx: { value: new THREE.Vector2(0, 0) },
+        uGroundOriginXZ: { value: new THREE.Vector2(0, 0) },
+        uGroundDxXZ: { value: new THREE.Vector2(1, 0) },
+        uGroundDyXZ: { value: new THREE.Vector2(0, 1) },
         uAtlasGrid: { value: new THREE.Vector2(atlas.cols, atlas.rows) },
         uBgColor: { value: new THREE.Color('#060a10') },
         uGroundColor: { value: new THREE.Color(this.config.groundColor) },
@@ -635,6 +693,7 @@ export class AsciiPostProcess {
         uBlackPoint: { value: this.config.contrastBlackPoint },
         uBlackBloomStrength: { value: this.config.blackBloomStrength },
         uGlyphSmoothing: { value: this.config.glyphSmoothing },
+        uFogOpacity: { value: this.config.fogOpacity },
         uBurstGlow: { value: 0 },
         uParryFlash: { value: 0 },
         uWaterMode: { value: this.config.waterMode === 'true-ascii' ? 1 : 0 },
@@ -689,8 +748,14 @@ export class AsciiPostProcess {
       color: 0x00ffff,
       side: THREE.DoubleSide,
     });
-    this.charMaskMaterial = new THREE.MeshBasicMaterial({
-      color: 0xff0000,
+    // Linear RGB channels in charMaskRT: R=1.0 marks solid char; G=1.0 = Player (player-locked),
+    // G=0.5 = Enemies/NPCs (world-locked). Constructed via (r,g,b) to bypass sRGB->linear gamma.
+    this.playerCharMaskMaterial = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.0, 1.0, 0.0),
+      side: THREE.DoubleSide,
+    });
+    this.npcCharMaskMaterial = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.0, 0.5, 0.0),
       side: THREE.DoubleSide,
     });
   }
@@ -708,6 +773,7 @@ export class AsciiPostProcess {
     u.uBlackPoint.value = config.contrastBlackPoint;
     u.uBlackBloomStrength.value = config.blackBloomStrength;
     u.uGlyphSmoothing.value = config.glyphSmoothing;
+    u.uFogOpacity.value = config.fogOpacity;
     u.uWaterMode.value = config.waterMode === 'true-ascii' ? 1 : 0;
     u.uFogMode.value = this.fogModeToInt(config.fogMode);
 
@@ -720,23 +786,48 @@ export class AsciiPostProcess {
     }
   }
 
+  private static gcd(a: number, b: number): number {
+    let x = Math.abs(Math.floor(a + 0.5));
+    let y = Math.abs(Math.floor(b + 0.5));
+    while (y !== 0) {
+      const t = x % y;
+      x = y;
+      y = t;
+    }
+    return x || 1;
+  }
+
+  private static lcm(a: number, b: number): number {
+    const ia = Math.max(1, Math.floor(a + 0.5));
+    const ib = Math.max(1, Math.floor(b + 0.5));
+    return (ia / AsciiPostProcess.gcd(ia, ib)) * ib;
+  }
+
   private updateCellSizes(dpr: number): void {
     const c = this.config;
-    const wX = Math.max(4, Math.round(c.worldCellSize * dpr));
-    const wY = Math.max(6, Math.round(c.worldCellSize * 1.42 * dpr));
+    // Quantize every tier to clean integer pixel dimensions (>= 2px) matching
+    // GLSL `max(2.0, floor(cellSize + 0.5))` so cell boundaries never swim across
+    // fractional pixels during continuous camera motion.
+    const quantize = (value: number, minPx = 2): number =>
+      Math.max(minPx, Math.floor(value + 0.5));
 
-    const cX = Math.max(2, Math.round(wX / c.charDensity));
-    const cY = Math.max(3, Math.round(wY / c.charDensity));
+    const wX = quantize(c.worldCellSize * dpr, 4);
+    const wY = quantize(c.worldCellSize * 1.42 * dpr, 6);
 
-    const gX = Math.max(2, Math.round(wX / c.groundDensity));
-    const gY = Math.max(3, Math.round(wY / c.groundDensity));
+    const cX = quantize(wX / c.charDensity, 2);
+    const cY = quantize(wY / c.charDensity, 3);
 
-    const waX = Math.max(2, Math.round(wX / c.waterDensity));
-    const waY = Math.max(3, Math.round(wY / c.waterDensity));
+    const gX = quantize(wX / c.groundDensity, 2);
+    const gY = quantize(wY / c.groundDensity, 3);
 
-    const fogDiv = c.fogMode === 'fine-ascii' ? 2.0 : c.fogMicroScale;
-    const fX = Math.max(2, Math.round(wX / fogDiv));
-    const fY = Math.max(3, Math.round(wY / fogDiv));
+    // Lock water and static moss/mist overlay to a clean 8px world-locked grid (no 2.3px sub-pixel flicker).
+    const waterCellSize = 8.0;
+    const waX = quantize(waterCellSize * dpr, 8);
+    const waY = quantize(waterCellSize * 1.42 * dpr, 11);
+
+    const staticMistCellSize = 8.0;
+    const fX = quantize(staticMistCellSize * dpr, 8);
+    const fY = quantize(staticMistCellSize * 1.42 * dpr, 11);
 
     const u = this.compositeMaterial.uniforms;
     (u.uWorldCell.value as THREE.Vector2).set(wX, wY);
@@ -806,21 +897,50 @@ export class AsciiPostProcess {
 
   /**
    * Continuous floating-point world/entity grid lock (zero discrete Math.floor snaps).
-   * World, ground, water and fog lock to projected world origin; characters lock to
-   * the player's projected torso so glyphs never settle-snap when stopping.
+   * Projects fixed world origin (0, 0, 0) into exact WebGL framebuffer pixel coordinates
+   * `(ndc * 0.5 + 0.5) * uResolution`. When the camera moves north (world -Z), projected
+   * `wPy` decreases by the exact same pixel delta as `gl_FragCoord.y`, keeping glyphs
+   * glued to ground/water with zero sliding. Never pre-modulos by a single tier's cell
+   * size: wraps only by the exact integer common multiple of all world-locked tier sizes
+   * (for float32 precision) and lets the fragment shader apply `mod(uWorldAnchorPx, tierCell)`
+   * independently per tier.
    */
+  /** Intersect an orthographic camera NDC coordinate with the y = 0 ground plane. */
+  private intersectGroundXZ(
+    camera: THREE.OrthographicCamera,
+    ndcX: number,
+    ndcY: number,
+  ): [number, number] {
+    this.rayNear.set(ndcX, ndcY, -1).unproject(camera);
+    this.rayFar.set(ndcX, ndcY, 1).unproject(camera);
+    const dy = this.rayFar.y - this.rayNear.y;
+    const t = Math.abs(dy) > 1e-6 ? -this.rayNear.y / dy : 0;
+    return [
+      this.rayNear.x + t * (this.rayFar.x - this.rayNear.x),
+      this.rayNear.z + t * (this.rayFar.z - this.rayNear.z),
+    ];
+  }
+
   private updateGridLockOffsets(
     renderer: THREE.WebGLRenderer,
     worldCamera: THREE.OrthographicCamera,
     playerPos: THREE.Vector2,
   ): void {
     const u = this.compositeMaterial.uniforms;
+    worldCamera.updateMatrixWorld(true);
+
+    // Always update orthographic screen->ground XZ affine basis for the static 8px mist mask.
+    const [ox, oz] = this.intersectGroundXZ(worldCamera, 0, 0);
+    const [xx, xz] = this.intersectGroundXZ(worldCamera, 1, 0);
+    const [yx, yz] = this.intersectGroundXZ(worldCamera, 0, 1);
+    (u.uGroundOriginXZ.value as THREE.Vector2).set(ox, oz);
+    (u.uGroundDxXZ.value as THREE.Vector2).set(xx - ox, xz - oz);
+    (u.uGroundDyXZ.value as THREE.Vector2).set(yx - ox, yz - oz);
+
     if (this.config.gridLockMode !== 'entity-world') {
-      (u.uWorldGridOffset.value as THREE.Vector2).set(0, 0);
-      (u.uGroundGridOffset.value as THREE.Vector2).set(0, 0);
-      (u.uWaterGridOffset.value as THREE.Vector2).set(0, 0);
-      (u.uCharGridOffset.value as THREE.Vector2).set(0, 0);
-      (u.uFogGridOffset.value as THREE.Vector2).set(0, 0);
+      (u.uWorldAnchorPx.value as THREE.Vector2).set(0, 0);
+      (u.uWorldOriginPx.value as THREE.Vector2).set(0, 0);
+      (u.uCharAnchorPx.value as THREE.Vector2).set(0, 0);
       return;
     }
 
@@ -829,31 +949,38 @@ export class AsciiPostProcess {
     const height = this.drawSize.y;
     if (width <= 0 || height <= 0) return;
 
-    worldCamera.updateMatrixWorld(true);
+    const contMod = (px: number, period: number): number => ((px % period) + period) % period;
 
-    const contMod = (px: number, cell: number): number => ((px % cell) + cell) % cell;
-
-    // 1. World / Ground / Water / Fog anchored continuously to world origin (0, 0, 0).
+    // 1. World / Ground / Water / Fog / World-Locked Enemies anchored continuously to world origin (0, 0, 0).
     this.projVec.set(0, 0, 0).project(worldCamera);
     const wPx = (this.projVec.x * 0.5 + 0.5) * width;
     const wPy = (this.projVec.y * 0.5 + 0.5) * height;
+    (u.uWorldOriginPx.value as THREE.Vector2).set(wPx, wPy);
 
     const wc = u.uWorldCell.value as THREE.Vector2;
     const gc = u.uGroundCell.value as THREE.Vector2;
     const wac = u.uWaterCell.value as THREE.Vector2;
     const fc = u.uFogCell.value as THREE.Vector2;
+    const cc = u.uCharCell.value as THREE.Vector2;
 
-    (u.uWorldGridOffset.value as THREE.Vector2).set(contMod(wPx, wc.x), contMod(wPy, wc.y));
-    (u.uGroundGridOffset.value as THREE.Vector2).set(contMod(wPx, gc.x), contMod(wPy, gc.y));
-    (u.uWaterGridOffset.value as THREE.Vector2).set(contMod(wPx, wac.x), contMod(wPy, wac.y));
-    (u.uFogGridOffset.value as THREE.Vector2).set(contMod(wPx, fc.x), contMod(wPy, fc.y));
+    const lcmX = AsciiPostProcess.lcm(
+      AsciiPostProcess.lcm(AsciiPostProcess.lcm(wc.x, gc.x), AsciiPostProcess.lcm(wac.x, fc.x)),
+      cc.x,
+    );
+    const lcmY = AsciiPostProcess.lcm(
+      AsciiPostProcess.lcm(AsciiPostProcess.lcm(wc.y, gc.y), AsciiPostProcess.lcm(wac.y, fc.y)),
+      cc.y,
+    );
 
-    // 2. Character 2x ASCII grid anchored continuously to the player's projected torso.
+    const anchorX = lcmX <= 65536 ? contMod(wPx, lcmX) : wPx;
+    const anchorY = lcmY <= 65536 ? contMod(wPy, lcmY) : wPy;
+    (u.uWorldAnchorPx.value as THREE.Vector2).set(anchorX, anchorY);
+
+    // 2. Player 2x ASCII grid anchored continuously to the player's projected torso.
     this.projVec.set(playerPos.x, 0.9, -playerPos.y).project(worldCamera);
     const cPx = (this.projVec.x * 0.5 + 0.5) * width;
     const cPy = (this.projVec.y * 0.5 + 0.5) * height;
-    const cc = u.uCharCell.value as THREE.Vector2;
-    (u.uCharGridOffset.value as THREE.Vector2).set(contMod(cPx, cc.x), contMod(cPy, cc.y));
+    (u.uCharAnchorPx.value as THREE.Vector2).set(cPx, cPy);
   }
 
   /** Gather currently-visible meshes flagged to skip depth prepass / solid mask. */
@@ -926,6 +1053,7 @@ export class AsciiPostProcess {
       groundObject,
       waterObject,
       characterObjects,
+      playerObject,
       grassScene,
       atmoScene,
       weatherScene,
@@ -980,7 +1108,7 @@ export class AsciiPostProcess {
     for (const skip of this.skipDepthMeshes) skip.visible = true;
 
     // ------------------------------------------------------------------
-    // 3A. MICRO-ASCII GROUND -> groundRT (receives exact texel-snapped PCF shadows!)
+    // 3A. SMOOTH DARK FLOOR -> groundRT (receives exact texel-snapped PCF shadows!)
     // ------------------------------------------------------------------
     renderer.setRenderTarget(this.groundRT);
     renderer.setClearColor(0x000000, 0);
@@ -1033,7 +1161,7 @@ export class AsciiPostProcess {
     renderer.render(worldScene, worldCamera);
     for (const h of hiddenForChar) h.visible = true;
 
-    // 4b. Solid character silhouette mask into charMaskRT.
+    // 4b. Solid character silhouette mask into charMaskRT (Player G=1.0, Enemies/NPCs G=0.5).
     for (const o of characterObjects) o.visible = false;
     renderer.setRenderTarget(this.charMaskRT);
     renderer.setClearColor(0x000000, 0);
@@ -1050,8 +1178,29 @@ export class AsciiPostProcess {
     }
     const hiddenForCharMask = this.hideExcept(worldScene, charSet);
     const hiddenTransChar = this.hideTransparentInRoots(characterObjects);
-    worldScene.overrideMaterial = this.charMaskMaterial;
-    renderer.render(worldScene, worldCamera);
+
+    const playerRoot = playerObject ?? characterObjects[0] ?? null;
+    const npcRoots: THREE.Object3D[] = [];
+    for (const obj of characterObjects) {
+      if (obj !== playerRoot) npcRoots.push(obj);
+    }
+
+    // Draw player mask (R=1.0, G=1.0) first, then depth-tested enemies/NPCs (R=1.0, G=0.5).
+    if (playerRoot && playerRoot.visible) {
+      const npcVis = npcRoots.map((o) => o.visible);
+      for (const o of npcRoots) o.visible = false;
+      worldScene.overrideMaterial = this.playerCharMaskMaterial;
+      renderer.render(worldScene, worldCamera);
+      for (let i = 0; i < npcRoots.length; i++) npcRoots[i].visible = npcVis[i];
+    }
+    if (npcRoots.length > 0) {
+      const pVis = playerRoot ? playerRoot.visible : false;
+      if (playerRoot) playerRoot.visible = false;
+      worldScene.overrideMaterial = this.npcCharMaskMaterial;
+      renderer.render(worldScene, worldCamera);
+      if (playerRoot) playerRoot.visible = pVis;
+    }
+
     worldScene.overrideMaterial = prevOverride;
     for (const h of hiddenTransChar) h.visible = true;
     for (const h of hiddenForCharMask) h.visible = true;
@@ -1195,6 +1344,7 @@ export class AsciiPostProcess {
     this.fullscreenGeometry.dispose();
     this.depthOnlyMaterial.dispose();
     this.worldSolidMaskMaterial.dispose();
-    this.charMaskMaterial.dispose();
+    this.playerCharMaskMaterial.dispose();
+    this.npcCharMaskMaterial.dispose();
   }
 }

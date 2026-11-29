@@ -122,23 +122,23 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     if (uFogOpacity <= 0.005) discard;
-    float t = uTime * 0.24 * max(0.22, uWindSpeed);
+    float t = uTime * 0.16 * max(0.20, uWindSpeed);
 
-    // World-space domain-warped FBM ribbons so fog drifts cleanly without sliding with camera.
-    vec2 p1 = vWPos.xz * 0.16 + vec2(t, -t * 0.48);
+    // Smooth low-frequency world-space domain-warped FBM mist (composited unquantized).
+    vec2 p1 = vWPos.xz * 0.11 + vec2(t, -t * 0.42);
     vec2 warp = vec2(fFbm(p1 + vec2(3.1, 1.7)), fFbm(p1 + vec2(-2.4, 4.3)));
-    float ribbon = fFbm(vWPos.xz * 0.21 + warp * 1.48 - vec2(t * 1.25, t * 0.35));
+    float ribbon = fFbm(vWPos.xz * 0.14 + warp * 1.25 - vec2(t * 0.95, t * 0.28));
 
     float distFromPlayer = length(vWPos.xz - uPlayerPos.xz);
     float edgeFade = 1.0 - smoothstep(18.0, 27.0, distFromPlayer);
-    float playerPart = smoothstep(0.55, 2.2, distFromPlayer);
+    float playerPart = smoothstep(0.65, 2.6, distFromPlayer);
 
-    float density = smoothstep(0.40, 0.78, ribbon) * edgeFade * (0.42 + 0.58 * playerPart);
-    float alpha = clamp(density * uFogOpacity * 0.74, 0.0, 0.85);
-    if (alpha < 0.015) discard;
+    float density = smoothstep(0.36, 0.80, ribbon) * edgeFade * (0.36 + 0.64 * playerPart);
+    float alpha = clamp(density * uFogOpacity * 0.24, 0.0, 0.34);
+    if (alpha < 0.003) discard;
 
-    vec3 lowFog = mix(vec3(0.42, 0.52, 0.62), uAmbientTintColor * 1.8 + vec3(0.18), 0.55);
-    vec3 hiFog  = mix(vec3(0.76, 0.86, 0.96), uOverallLightColor, 0.65);
+    vec3 lowFog = mix(vec3(0.30, 0.38, 0.46), uAmbientTintColor * 1.15 + vec3(0.10), 0.50);
+    vec3 hiFog  = mix(vec3(0.56, 0.66, 0.74), uOverallLightColor * 0.82, 0.55);
     vec3 fogCol = mix(lowFog, hiFog, density);
     gl_FragColor = vec4(fogCol, alpha);
   }
@@ -146,7 +146,7 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
 
 export class WeatherLayer implements IRenderLayer {
   public readonly object3D: THREE.InstancedMesh;
-  /** Ground-hugging FBM fog planes rendered into `atmoRT` (quantized on Row 4). */
+  /** Ground-hugging smooth FBM mist planes rendered into `atmoRT` (unquantized). */
   public readonly fogObject3D = new THREE.Group();
   private readonly material: THREE.ShaderMaterial;
   private readonly fogMaterial: THREE.ShaderMaterial;

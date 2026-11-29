@@ -80,37 +80,33 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     );
   }
 
-  float wFbm(vec2 p) {
+  // Analytic mipmap attenuation for procedural water octaves & fine wave/foam bands:
+  // fades any frequency smoothly toward its mean as wavelength approaches <= 2 screen pixels.
+  float wOctaveAtten(float freq, float fwMax) {
+    return 1.0 - smoothstep(0.5, 1.5, freq * fwMax);
+  }
+
+  float wFbm(vec2 p, float baseFreq, float fwMax) {
     float v = 0.0;
     float a = 0.5;
+    float f = baseFreq;
     for (int i = 0; i < 3; i++) {
-      v += a * wNoise(p);
+      float att = wOctaveAtten(f, fwMax);
+      v += a * (att > 0.001 ? mix(0.5, wNoise(p), att) : 0.5);
       p *= 2.04;
+      f *= 2.04;
       a *= 0.5;
     }
     return v;
   }
 
-  // Dual-phase animated flow-map advection along singularity-free potential-flow coordinates.
-  float dualPhaseFlowFbm(vec2 streamCoord, float time, float speed, float scale) {
-    vec2 streamUV = vec2(streamCoord.x * scale * 1.25, streamCoord.y * scale * 0.46);
-    float cycle = time * (0.04 + speed * 0.55);
-    float p0 = fract(cycle);
-    float p1 = fract(cycle + 0.5);
-    float blend = abs(2.0 * p0 - 1.0);
-
-    float n0 = wFbm(streamUV - vec2(0.0, p0 * 2.6));
-    float n1 = wFbm(streamUV - vec2(0.0, p1 * 2.6) + vec2(4.3, 2.7));
-    return mix(n0, n1, blend);
-  }
-
   // Crisp procedural cratered lunar disc (dark maria + crater rims + limb darkening).
-  float evaluateMoonCraterPattern(vec2 md, float radius) {
+  float evaluateMoonCraterPattern(vec2 md, float radius, float fwMax) {
     float r = length(md) / radius;
     if (r > 1.0) return 0.0;
 
     float limb = smoothstep(1.0, 0.84, r) * (0.58 + 0.42 * sqrt(max(0.0, 1.0 - r * r * 0.78)));
-    float maria = smoothstep(0.38, 0.66, wFbm(md * 1.15 + vec2(1.4, -0.8)));
+    float maria = smoothstep(0.38, 0.66, wFbm(md * 1.15 + vec2(1.4, -0.8), 1.15, fwMax));
     float highlands = mix(0.94, 0.30, maria);
 
     float c1 = length(md - vec2(-0.42,  0.34));
@@ -126,7 +122,8 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     craterShade += (1.0 - smoothstep(0.0, 0.07, abs(c3 - 0.23))) * 0.18;
     craterShade -= smoothstep(0.22, 0.06, c4) * 0.30;
 
-    float microGrain = 0.86 + 0.26 * wNoise(md * 5.2);
+    float grainAtt = wOctaveAtten(5.2, fwMax);
+    float microGrain = 0.86 + 0.26 * (grainAtt > 0.001 ? mix(0.5, wNoise(md * 5.2), grainAtt) : 0.5);
     return clamp(limb * highlands * craterShade * microGrain, 0.0, 1.0);
   }
 
@@ -144,7 +141,7 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
     // Fixed orthogonal river space (x = cross-stream, y = downstream) — zero seam discontinuities.
     streamCoord = vec2(dot(xy, perpDir), dot(xy, baseDir));
-    float calmRate = 0.55 + flowSpeed * 2.4;
+    float calmRate = 0.42 + flowSpeed * 1.8;
     rockFoam = 0.0;
 
     // 1. Singularity-free 2D potential-flow streamlines & gentle collars around up to 12 nearby rocks.
@@ -239,6 +236,11 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
+    // Compute world-plane screen-space derivatives BEFORE discard so shoreline
+    // 2x2 fragment quads always have valid analytic mipmap derivatives.
+    vec2 wFw = fwidth(vWorld);
+    float wFwMax = max(wFw.x, wFw.y) * 2.5;
+
     vec2 uv = (vWorld + uWorldSize * 0.5) / uWorldSize;
     vec4 t = texture2D(uTerrainMap, uv);
 
@@ -254,25 +256,29 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     float waveRip;
     evaluateCreekDynamics(vWorld, uTime, uFlowSpeed, streamCoord, rockFoam, dynWake, waveRip);
 
-    float calmRate = 0.55 + uFlowSpeed * 2.4;
     float depthMask = smoothstep(0.0, -2.2, edgeDist);
 
-    // Settings Water channel base tint (sRGB -> physical linear), preserving reflections.
+    // Smooth dark midnight-slate base tint (sRGB -> physical linear), like thick still ink/fog.
     vec3 lin = pow(max(uWaterColor, vec3(0.0)), vec3(2.2));
-    vec3 shallowCol = mix(vec3(0.018, 0.044, 0.072), lin * 0.34, 0.72);
-    vec3 deepCol    = mix(vec3(0.008, 0.022, 0.044), lin * 0.14, 0.72);
+    vec3 shallowCol = mix(vec3(0.013, 0.026, 0.044), lin * 0.26, 0.65);
+    vec3 deepCol    = mix(vec3(0.005, 0.012, 0.024), lin * 0.10, 0.65);
     vec3 col = mix(shallowCol, deepCol, depthMask);
 
-    // Smooth potential-flow water current sheen.
-    float sheen = dualPhaseFlowFbm(streamCoord, uTime, uFlowSpeed, 0.90);
-    vec3 sheenTint = mix(vec3(0.032, 0.062, 0.104), lin * 0.52 + vec3(0.012, 0.024, 0.042), 0.55);
-    col += sheenTint * smoothstep(0.24, 0.78, sheen) * (0.45 + 0.55 * depthMask);
+    // Calm, static + ultra-slow world-space ink shading (zero boiling noise on undisturbed water).
+    float staticPool = wFbm(vWorld * 0.22 + vec2(2.7, -1.9), 0.22, wFwMax);
+    vec2 slowInkUv = streamCoord * 0.32 - vec2(0.0, uTime * 0.012 * max(0.2, uFlowSpeed));
+    float slowInk = wFbm(slowInkUv, 0.32, wFwMax);
+    float calmTone = mix(staticPool, slowInk, 0.30);
+
+    vec3 inkTint = mix(vec3(0.022, 0.042, 0.068), lin * 0.38 + vec3(0.008, 0.016, 0.028), 0.52);
+    col += inkTint * smoothstep(0.28, 0.80, calmTone) * (0.42 + 0.58 * depthMask);
 
     // Recessed bank overhang shadow beneath dark grassy lip.
     float bankShadow = smoothstep(-0.85, -0.02, edgeDist);
     col = mix(col, vec3(0.002, 0.005, 0.010), bankShadow * 0.88);
 
-    // Warm bank / lantern reflections (8 nearest lights, capped linear output).
+    // Warm bank / lantern reflections (calm unless disturbed by dynamic wakes).
+    float lightRipAtt = wOctaveAtten(2.4 / 3.14159265, wFwMax);
     vec3 lightAccum = vec3(0.0);
     for (int i = 0; i < ${MAX_WATER_LIGHTS}; i++) {
       if (float(i) >= uLightCount) break;
@@ -284,77 +290,59 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       float fallZ = 1.0 - smoothstep(0.0, rz, abs(d.y));
       float fall = fallX * fallZ;
       float intensity = min(L.w, 0.85);
-      float ripple = 0.65 + 0.35 * sin(vWorld.y * 7.5 - uTime * calmRate * 1.4 + float(i) * 1.7);
-      lightAccum += vec3(0.22, 0.10, 0.02) * fall * intensity * ripple;
+      float calmRipple = 0.88 + 0.12 * sin(vWorld.y * 2.4 + float(i) * 1.7 + waveRip * 3.2) * lightRipAtt;
+      lightAccum += vec3(0.22, 0.10, 0.02) * fall * intensity * calmRipple;
     }
     col += min(lightAccum, vec3(0.26, 0.13, 0.03)) * (1.0 - bankShadow * 0.6);
 
-    // Exact-height planar mirrored reflection of player & shoreline silhouettes.
-    float worldZ = -vWorld.y;
+    // Exact-height planar mirrored reflection (still unless disturbed by dynamic wakes).
     float refVis = 0.0;
     vec3 refContrib = vec3(0.0);
     if (uScreenResolution.x > 2.0) {
       vec2 refUv = gl_FragCoord.xy / uScreenResolution;
-      refUv.x += sin(worldZ * 9.0 + uTime * calmRate * 1.4) * 0.0018 + waveRip * 0.0065 * uWakeStrength;
-      refUv.y += waveRip * 0.0030 * uWakeStrength;
+      refUv.x += waveRip * 0.0075 * max(0.35, uWakeStrength * 1.8);
+      refUv.y += waveRip * 0.0035 * max(0.35, uWakeStrength * 1.8);
       vec4 ref = texture2D(uPlayerReflectionTex, clamp(refUv, vec2(0.001), vec2(0.999)));
-      float scan = 0.84 + 0.16 * sin(worldZ * 11.0 - uTime * calmRate * 1.6);
       refVis = ref.a * smoothstep(0.02, -0.14, edgeDist);
-      refContrib = min(ref.rgb * 0.92, vec3(0.75)) * refVis * scan;
+      refContrib = min(ref.rgb * 0.88, vec3(0.72)) * refVis;
     }
 
-    // Crisp cratered lunar disc positioned with subtle orthographic reflection parallax.
+    // Crisp cratered lunar disc positioned with subtle orthographic reflection parallax (still unless waked).
     vec2 moonCenter = uPlayerPos * 0.88 + vec2(5.4, -1.8);
     vec2 md = vWorld - moonCenter;
     // Compensate for 3/4 camera pitch foreshortening so the lunar disc reads circular on screen.
     md.y *= 0.72;
-    md.x += sin(worldZ * 9.5 - uTime * calmRate * 1.45) * 0.055 + waveRip * 0.09 * uWakeStrength;
+    md.x += waveRip * 0.11 * max(0.35, uWakeStrength * 1.8);
     float moonClip = 1.0 - smoothstep(-0.65, -0.16, edgeDist);
-    float moonCrater = evaluateMoonCraterPattern(md, 1.85) * moonClip * (1.0 - bankShadow * 0.88);
-    float moonScan = 0.82 + 0.18 * sin(worldZ * 14.0 - uTime * calmRate * 1.7);
-    float moonLum = moonCrater * moonScan * 0.82;
+    float moonCrater = evaluateMoonCraterPattern(md, 1.85, wFwMax) * moonClip * (1.0 - bankShadow * 0.88);
+    float moonLum = moonCrater * 0.78;
 
     float outAlpha = 1.0;
 
     if (uWaterMode == 1) {
-      // True-ASCII River Mode: flowing wave ribbons, shoreline lapping, smooth glints,
-      // potential-flow rock wakes, 32-node player wakes & cratered moon disc.
-      float ribbon = dualPhaseFlowFbm(streamCoord, uTime, uFlowSpeed, 1.32);
-      float flowWave = smoothstep(0.46, 0.84, ribbon) * 0.34;
-      float streak = smoothstep(0.66, 0.88, ribbon) * 0.42;
+      // Calm 8px Shaded ASCII River: still dark midnight-slate ink + subtle static shoreline,
+      // with animation restricted strictly to rock collars, rock V-wakes, and 32-node player wakes.
+      float staticGlyphBed = smoothstep(0.38, 0.78, calmTone) * (1.0 - bankShadow * 0.85) * 0.14;
+      float shoreBand = smoothstep(-0.46, -0.14, edgeDist) * (1.0 - smoothstep(-0.12, -0.02, edgeDist));
+      float shoreEdge = shoreBand * (0.60 + 0.40 * staticPool) * 0.18;
 
-      // Cross-stream ripple cadence for legible Row 2 ASCII wave bands (~, -, =).
-      float waveBand = 0.5 + 0.5 * sin(streamCoord.y * 3.1 - uTime * calmRate * 0.95 + ribbon * 4.2);
-      float subtleRipple = smoothstep(0.42, 0.92, waveBand) * (1.0 - bankShadow * 0.82) * 0.16;
+      float dynamicDisturbance = (rockFoam * 0.78 + dynWake * 1.18) * max(0.35, uWakeStrength * 1.85);
+      float foamEnergy = staticGlyphBed + shoreEdge + dynamicDisturbance;
 
-      // Shoreline lapping foam.
-      float shoreBand = smoothstep(-0.50, -0.18, edgeDist) * (1.0 - smoothstep(-0.16, -0.04, edgeDist));
-      float shoreAnim = 0.55 + 0.45 * sin(streamCoord.y * 4.2 - uTime * calmRate);
-      float shoreFoam = shoreBand * shoreAnim * 0.46;
-
-      // Smoothly enveloped sparse glints drifting downstream (zero single-frame pops).
-      vec2 driftPos = vec2(streamCoord.x, streamCoord.y - uTime * (0.18 + uFlowSpeed * 1.1));
-      vec2 gCell = floor(driftPos * 1.6);
-      float gSeed = wHash(gCell);
-      float gTick = uTime * 0.45 + gSeed * 6.2831;
-      float gEnv = sin(fract(gTick) * 3.14159265);
-      float glint = smoothstep(0.968, 1.0, wHash(gCell + floor(gTick) * 7.0)) * gEnv * 0.56 * (1.0 - bankShadow);
-
-      float foamEnergy = flowWave + streak + subtleRipple + shoreFoam
-                       + (rockFoam * 0.65 + dynWake * 1.05) * uWakeStrength + glint;
-      vec3 foamLow = mix(vec3(0.24, 0.44, 0.68), lin * 1.65 + vec3(0.10, 0.22, 0.36), 0.38);
-      vec3 foamCol = mix(foamLow, vec3(0.90, 0.96, 1.0), clamp(foamEnergy * 0.85, 0.0, 1.0))
+      vec3 inkMid = mix(vec3(0.14, 0.25, 0.38), lin * 1.10 + vec3(0.06, 0.12, 0.20), 0.40);
+      vec3 wakeBright = vec3(0.86, 0.94, 1.0);
+      vec3 foamCol = mix(inkMid, wakeBright, clamp(dynamicDisturbance * 0.95, 0.0, 1.0))
                    * clamp(foamEnergy, 0.0, 1.15);
 
       vec3 moonCol = mix(vec3(0.26, 0.38, 0.56), vec3(0.88, 0.94, 1.0), moonCrater) * moonLum;
 
       col = col + foamCol + refContrib;
       if (moonLum > 0.06) {
-        col = max(col, moonCol + foamCol * 0.35);
+        col = max(col, moonCol + foamCol * 0.28);
       }
 
       // Alpha channel encodes glyph row in AsciiPostProcess:
-      // 0.62 = Row 2 flowing water waves/foam, 1.0 = Row 1 rich 26-glyph moon/reflection.
+      // 0.62 = Row 2 calm shaded ink & dynamic wakes, 1.0 = Row 1 rich 26-glyph moon/reflection.
       outAlpha = (moonLum > 0.08 || refVis > 0.22) ? 1.0 : 0.62;
     } else {
       // Hybrid Smooth + ASCII comparison mode.
@@ -364,7 +352,7 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       col = mix(col, max(col, moonCol), smoothstep(0.04, 0.14, moonLum));
       col += refContrib * 0.84;
 
-      float wakeGlow = (rockFoam * 0.38 + dynWake * 0.62) * uWakeStrength;
+      float wakeGlow = (rockFoam * 0.45 + dynWake * 0.78) * max(0.35, uWakeStrength * 1.85);
       col += vec3(0.048, 0.084, 0.130) * clamp(wakeGlow, 0.0, 1.15);
       outAlpha = 1.0;
     }
@@ -372,8 +360,8 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     // Cap clean water before Blight mix so the river never clips into featureless white.
     col = min(col, vec3(0.85));
 
-    // Swirling toxic Blight (northern upstream zone, G channel).
-    float swirl = 0.5 + 0.5 * sin(vWorld.x * 0.9 - vWorld.y * 0.35 + uTime * 1.1);
+    // Ultra-slow toxic Blight (northern upstream zone, G channel).
+    float swirl = 0.5 + 0.5 * sin(vWorld.x * 0.7 - vWorld.y * 0.28 + uTime * 0.12);
     vec3 blightCol = mix(vec3(0.025, 0.22, 0.045), vec3(0.18, 0.025, 0.34), swirl) * (0.75 + 0.5 * swirl);
     col = mix(col, blightCol, blight * 0.65);
 

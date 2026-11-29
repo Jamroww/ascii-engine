@@ -465,6 +465,11 @@ export class Engine {
     this.moonLight.intensity = theme.sunIntensity;
     this.hemiLight.intensity = theme.skyFillIntensity;
     Object.assign(this.renderConfig, getLevelV2Defaults(theme.id));
+    if (theme.id === 'act1_harbor') {
+      this.activePalette.groundColor = this.renderConfig.groundColor;
+      this.activePalette.foliageBase = this.renderConfig.grassBaseColor;
+      this.activePalette.foliageTip = this.renderConfig.grassTipColor;
+    }
     this.applyRenderConfig();
     this.syncPalette();
     this.updateKeyLightShadowCamera();
@@ -502,6 +507,12 @@ export class Engine {
   /** Restore the active level's preset palette. */
   public resetPalette(): void {
     this.activePalette = clonePalette(this.activeTheme.palette);
+    if (this.activeTheme.id === 'act1_harbor') {
+      const defaults = getLevelV2Defaults('act1_harbor');
+      this.activePalette.groundColor = defaults.groundColor;
+      this.activePalette.foliageBase = defaults.grassBaseColor;
+      this.activePalette.foliageTip = defaults.grassTipColor;
+    }
     this.syncPalette();
   }
 
@@ -807,6 +818,7 @@ export class Engine {
         groundObject: this.groundObject,
         waterObject: this.waterObject,
         characterObjects: this.getCharacterObjects(),
+        playerObject: this.player3D.group,
         grassScene: this.grassScene,
         atmoScene: this.atmoScene,
         weatherScene: this.weatherScene,
