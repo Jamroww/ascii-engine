@@ -127,6 +127,16 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     return clamp(limb * highlands * craterShade * microGrain, 0.0, 1.0);
   }
 
+  // Doubled-angle tangent tensor in screen-foreshortened coordinates so 180-deg symmetric
+  // directional flow/wake tangents reinforce cleanly without cancelling opposite signs.
+  vec2 flowDirTensor(vec2 t) {
+    vec2 st = vec2(t.x, t.y * 0.68);
+    float l = length(st);
+    if (l < 0.0001) return vec2(0.0);
+    st /= l;
+    return vec2(st.x * st.x - st.y * st.y, 2.0 * st.x * st.y);
+  }
+
   void evaluateCreekDynamics(
     vec2 xy,
     float time,
@@ -134,7 +144,10 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     out vec2 streamCoord,
     out float rockFoam,
     out float dynamicWake,
-    out float waveRipple
+    out float waveRipple,
+    out vec2 flowTensor,
+    out float curveSide,
+    out float eddyWeight
   ) {
     vec2 baseDir = vec2(${FLOW_DIR_X.toFixed(6)}, ${FLOW_DIR_Y.toFixed(6)});
     vec2 perpDir = vec2(${(-FLOW_DIR_Y).toFixed(6)}, ${FLOW_DIR_X.toFixed(6)});
@@ -143,8 +156,11 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     streamCoord = vec2(dot(xy, perpDir), dot(xy, baseDir));
     float calmRate = 0.42 + flowSpeed * 1.8;
     rockFoam = 0.0;
+    flowTensor = vec2(0.0);
+    curveSide = 0.0;
+    eddyWeight = 0.0;
 
-    // 1. Singularity-free 2D potential-flow streamlines & gentle collars around up to 12 nearby rocks.
+    // 1. Singularity-free 2D potential-flow streamlines & curving collars around up to 12 nearby rocks.
     for (int i = 0; i < ${MAX_WATER_ROCKS}; i++) {
       if (float(i) >= uRockCount) break;
       vec2 rPos = uRocks[i].xy;
@@ -164,21 +180,39 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       vec2 n = d / max(dist, 0.001);
       float into = dot(baseDir, n);
       float waveTick = 0.68 + 0.32 * sin(dist * 4.2 - time * calmRate);
-      float bowCollar = (1.0 - smoothstep(0.0, 0.38, abs(dist - rRad * 1.12)))
+      float bowCollar = (1.0 - smoothstep(0.0, 0.42, abs(dist - rRad * 1.12)))
                       * (0.45 + 0.55 * smoothstep(-0.3, 0.85, -into));
 
       float vArm = abs(abs(sPerp) - (rRad * 0.62 + max(0.0, sDown) * 0.24));
       float animPulse = 0.68 + 0.32 * sin(sDown * 3.4 - time * calmRate);
-      float vLine = (1.0 - smoothstep(0.0, 0.28, vArm))
+      float vLine = (1.0 - smoothstep(0.0, 0.30, vArm))
                   * smoothstep(0.0, 0.45, sDown)
                   * (1.0 - smoothstep(1.8, 4.0, sDown))
                   * animPulse;
-      float eddy = (1.0 - smoothstep(0.0, rRad * 0.95, abs(sPerp)))
-                 * smoothstep(0.1, 0.6, sDown)
+      float eddy = (1.0 - smoothstep(0.0, rRad * 0.98, abs(sPerp)))
+                 * smoothstep(0.08, 0.6, sDown)
                  * (1.0 - smoothstep(1.0, 2.5, sDown))
                  * waveTick;
 
-      rockFoam += bowCollar * 0.68 * waveTick + vLine * 0.62 + eddy * 0.28;
+      float bowW = bowCollar * 0.72 * waveTick;
+      float vW = vLine * 0.66;
+      float edW = eddy * 0.34;
+      rockFoam += bowW + vW + edW;
+
+      if (bowW + vW + edW > 0.01) {
+        // Potential-flow tangential deflection + curving collar tangent around the rock.
+        vec2 ringTan = vec2(-n.y, n.x);
+        float sideSign = sPerp >= 0.0 ? 1.0 : -1.0;
+        vec2 armTan = baseDir + perpDir * (sideSign * 0.72);
+        vec2 potTan = baseDir - n * (into * clamp(rad2 / max(r2, rad2 * 0.5), 0.0, 1.0));
+        flowTensor += flowDirTensor(ringTan) * (bowW * 1.15 + edW * 0.85);
+        flowTensor += flowDirTensor(armTan) * (vW * 1.10);
+        flowTensor += flowDirTensor(potTan) * (falloff * 0.25);
+
+        float lr = d.x < 0.0 ? -1.0 : 1.0;
+        curveSide += lr * (bowW * 1.2 + edW * 0.95);
+        eddyWeight += bowW * 0.95 + edW * 0.85;
+      }
     }
 
     // 2. Live 32-node dynamic wake ring buffer (smoothly advected downstream in CPU update).
@@ -196,18 +230,28 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
       float rOuter = 0.20 + age * (0.72 + inten * 0.28);
       float rInner = max(0.08, rOuter - 0.30);
-      float ringOuter = 1.0 - smoothstep(0.0, 0.18 + age * 0.06, abs(dist - rOuter));
-      float ringInner = 1.0 - smoothstep(0.0, 0.16 + age * 0.05, abs(dist - rInner));
+      float ringOuter = 1.0 - smoothstep(0.0, 0.20 + age * 0.06, abs(dist - rOuter));
+      float ringInner = 1.0 - smoothstep(0.0, 0.18 + age * 0.05, abs(dist - rInner));
 
       vec2 wDir = uWakeDirs[i];
       float along = dot(d, wDir);
       float crossW = abs(dot(d, vec2(-wDir.y, wDir.x)));
-      float vortex = (1.0 - smoothstep(0.0, 0.28 + age * 0.24, crossW))
+      float vortex = (1.0 - smoothstep(0.0, 0.30 + age * 0.24, crossW))
                    * (1.0 - smoothstep(0.0, 0.52 + age * 0.38, abs(along)));
 
-      float contrib = (ringOuter * 0.72 + ringInner * 0.36 + vortex * 0.40) * lifeFade * inten;
-      dynamicWake += contrib;
+      float ringW = (ringOuter * 0.78 + ringInner * 0.40) * lifeFade * inten;
+      float vortW = (vortex * 0.42) * lifeFade * inten;
+      dynamicWake += ringW + vortW;
       waveRipple += (ringOuter - ringInner * 0.55) * lifeFade * inten;
+
+      if (ringW + vortW > 0.01) {
+        vec2 n = d / max(dist, 0.001);
+        vec2 ringTan = vec2(-n.y, n.x);
+        flowTensor += flowDirTensor(ringTan) * (ringW * 1.25);
+        flowTensor += flowDirTensor(wDir) * (vortW * 0.85);
+        curveSide += (d.x < 0.0 ? -1.0 : 1.0) * ringW;
+        eddyWeight += ringW * 0.70;
+      }
     }
 
     // 3. Calm, non-oscillating potential-flow parting around standing player boots.
@@ -221,17 +265,30 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       float pFalloff = exp(-pR2 / 2.2);
       streamCoord.x -= pPerp * (0.48 / (pR2 + 0.35)) * pFalloff * 0.82;
 
-      float bow = (1.0 - smoothstep(0.0, 0.30, abs(pDist - 0.48)))
+      float bow = (1.0 - smoothstep(0.0, 0.34, abs(pDist - 0.48)))
                 * (0.75 + 0.25 * sin(pDist * 4.5 - time * calmRate * 1.1));
       float vArm = abs(abs(pPerp) - (0.30 + max(0.0, pDown) * 0.24));
       float ribbonAnim = 0.72 + 0.28 * sin(pDown * 3.2 - time * calmRate * 1.15);
-      float vRib = (1.0 - smoothstep(0.0, 0.24, vArm))
+      float vRib = (1.0 - smoothstep(0.0, 0.26, vArm))
                  * smoothstep(0.0, 0.35, pDown)
                  * (1.0 - smoothstep(1.6, 3.4, pDown))
                  * ribbonAnim;
 
-      dynamicWake += bow * 0.42 + vRib * 0.52;
+      float bowW = bow * 0.48;
+      float ribW = vRib * 0.58;
+      dynamicWake += bowW + ribW;
       waveRipple += bow * 0.28;
+
+      if (bowW + ribW > 0.01) {
+        vec2 pn = pd / max(pDist, 0.001);
+        vec2 pRingTan = vec2(-pn.y, pn.x);
+        float pSide = pPerp >= 0.0 ? 1.0 : -1.0;
+        vec2 pArmTan = baseDir + perpDir * (pSide * 0.72);
+        flowTensor += flowDirTensor(pRingTan) * (bowW * 1.25);
+        flowTensor += flowDirTensor(pArmTan) * (ribW * 1.10);
+        curveSide += (pd.x < 0.0 ? -1.0 : 1.0) * (bowW * 1.15);
+        eddyWeight += bowW * 0.90;
+      }
     }
   }
 
@@ -246,6 +303,7 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
     // R = river signed distance field (128 == shoreline, negative == inside water).
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
+    vec2 shoreGrad = vec2(dFdx(edgeDist), dFdy(edgeDist));
     if (edgeDist > 0.04) discard;
 
     float blight = t.g;
@@ -254,28 +312,42 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     float rockFoam;
     float dynWake;
     float waveRip;
-    evaluateCreekDynamics(vWorld, uTime, uFlowSpeed, streamCoord, rockFoam, dynWake, waveRip);
+    vec2 flowTensor;
+    float curveSide;
+    float eddyWeight;
+    evaluateCreekDynamics(
+      vWorld,
+      uTime,
+      uFlowSpeed,
+      streamCoord,
+      rockFoam,
+      dynWake,
+      waveRip,
+      flowTensor,
+      curveSide,
+      eddyWeight
+    );
 
     float depthMask = smoothstep(0.0, -2.2, edgeDist);
 
-    // Smooth dark midnight-slate base tint (sRGB -> physical linear), like thick still ink/fog.
+    // Near-black midnight ink water base (#03060a in sRGB) so bright curving wakes pop sharply.
     vec3 lin = pow(max(uWaterColor, vec3(0.0)), vec3(2.2));
-    vec3 shallowCol = mix(vec3(0.013, 0.026, 0.044), lin * 0.26, 0.65);
-    vec3 deepCol    = mix(vec3(0.005, 0.012, 0.024), lin * 0.10, 0.65);
-    vec3 col = mix(shallowCol, deepCol, depthMask);
+    vec3 litCol  = mix(vec3(0.0012, 0.0026, 0.0056), lin * 0.09, 0.45);
+    vec3 deepCol = mix(vec3(0.0005, 0.0012, 0.0028), lin * 0.04, 0.45);
+    vec3 col = mix(litCol, deepCol, depthMask);
 
-    // Calm, static + ultra-slow world-space ink shading (zero boiling noise on undisturbed water).
+    // Calm, sparse world-space ink shading (keeps open calm pockets mostly dark).
     float staticPool = wFbm(vWorld * 0.22 + vec2(2.7, -1.9), 0.22, wFwMax);
-    vec2 slowInkUv = streamCoord * 0.32 - vec2(0.0, uTime * 0.012 * max(0.2, uFlowSpeed));
-    float slowInk = wFbm(slowInkUv, 0.32, wFwMax);
-    float calmTone = mix(staticPool, slowInk, 0.30);
+    vec2 slowInkUv = streamCoord * 0.30 - vec2(0.0, uTime * 0.015 * max(0.2, uFlowSpeed));
+    float slowInk = wFbm(slowInkUv, 0.30, wFwMax);
+    float calmTone = mix(staticPool, slowInk, 0.38);
 
-    vec3 inkTint = mix(vec3(0.022, 0.042, 0.068), lin * 0.38 + vec3(0.008, 0.016, 0.028), 0.52);
-    col += inkTint * smoothstep(0.28, 0.80, calmTone) * (0.42 + 0.58 * depthMask);
+    vec3 inkTint = mix(vec3(0.0032, 0.0070, 0.0135), lin * 0.12 + vec3(0.0015, 0.0030, 0.0065), 0.40);
+    col += inkTint * smoothstep(0.54, 0.86, calmTone) * (0.32 + 0.68 * depthMask);
 
     // Recessed bank overhang shadow beneath dark grassy lip.
     float bankShadow = smoothstep(-0.85, -0.02, edgeDist);
-    col = mix(col, vec3(0.002, 0.005, 0.010), bankShadow * 0.88);
+    col = mix(col, vec3(0.0006, 0.0014, 0.0030), bankShadow * 0.88);
 
     // Warm bank / lantern reflections (calm unless disturbed by dynamic wakes).
     float lightRipAtt = wOctaveAtten(2.4 / 3.14159265, wFwMax);
@@ -295,7 +367,7 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     }
     col += min(lightAccum, vec3(0.26, 0.13, 0.03)) * (1.0 - bankShadow * 0.6);
 
-    // Exact-height planar mirrored reflection (still unless disturbed by dynamic wakes).
+    // Quarter-res dynamic-character reflection tinted subtly into the dark water base.
     float refVis = 0.0;
     vec3 refContrib = vec3(0.0);
     if (uScreenResolution.x > 2.0) {
@@ -304,7 +376,8 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       refUv.y += waveRip * 0.0035 * max(0.35, uWakeStrength * 1.8);
       vec4 ref = texture2D(uPlayerReflectionTex, clamp(refUv, vec2(0.001), vec2(0.999)));
       refVis = ref.a * smoothstep(0.02, -0.14, edgeDist);
-      refContrib = min(ref.rgb * 0.88, vec3(0.72)) * refVis;
+      vec3 tintedRef = mix(ref.rgb, ref.rgb * vec3(0.70, 0.84, 1.0), 0.35);
+      refContrib = min(tintedRef * 0.56, vec3(0.46)) * refVis;
     }
 
     // Crisp cratered lunar disc positioned with subtle orthographic reflection parallax (still unless waked).
@@ -315,45 +388,86 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     md.x += waveRip * 0.11 * max(0.35, uWakeStrength * 1.8);
     float moonClip = 1.0 - smoothstep(-0.65, -0.16, edgeDist);
     float moonCrater = evaluateMoonCraterPattern(md, 1.85, wFwMax) * moonClip * (1.0 - bankShadow * 0.88);
-    float moonLum = moonCrater * 0.78;
+    // Slightly tightened peak luminance keeps crater glyphs crisp without blowing out white bloom.
+    float moonLum = moonCrater * 0.64;
 
     float outAlpha = 1.0;
 
     if (uWaterMode == 1) {
-      // Calm 8px Shaded ASCII River: still dark midnight-slate ink + subtle static shoreline,
-      // with animation restricted strictly to rock collars, rock V-wakes, and 32-node player wakes.
-      float staticGlyphBed = smoothstep(0.38, 0.78, calmTone) * (1.0 - bankShadow * 0.85) * 0.14;
+      // Coarse Directional ASCII River: mostly near-black calm pockets with sparse subtle glints
+      // and bright curving directional ASCII wakes (~, -, /, \, (, ), ,, _) around rocks & characters.
+      float sparseCalm = smoothstep(0.60, 0.88, calmTone) * (1.0 - bankShadow * 0.85) * 0.075;
       float shoreBand = smoothstep(-0.46, -0.14, edgeDist) * (1.0 - smoothstep(-0.12, -0.02, edgeDist));
-      float shoreEdge = shoreBand * (0.60 + 0.40 * staticPool) * 0.18;
+      float shoreEdge = shoreBand * (0.65 + 0.35 * staticPool) * 0.36;
 
-      float dynamicDisturbance = (rockFoam * 0.78 + dynWake * 1.18) * max(0.35, uWakeStrength * 1.85);
-      float foamEnergy = staticGlyphBed + shoreEdge + dynamicDisturbance;
+      float dynamicDisturbance = (rockFoam * 1.02 + dynWake * 1.48) * max(0.50, uWakeStrength * 2.1);
+      float brightFoamEnergy = shoreEdge + dynamicDisturbance;
 
-      vec3 inkMid = mix(vec3(0.14, 0.25, 0.38), lin * 1.10 + vec3(0.06, 0.12, 0.20), 0.40);
-      vec3 wakeBright = vec3(0.86, 0.94, 1.0);
-      vec3 foamCol = mix(inkMid, wakeBright, clamp(dynamicDisturbance * 0.95, 0.0, 1.0))
-                   * clamp(foamEnergy, 0.0, 1.15);
-
-      vec3 moonCol = mix(vec3(0.26, 0.38, 0.56), vec3(0.88, 0.94, 1.0), moonCrater) * moonLum;
-
-      col = col + foamCol + refContrib;
-      if (moonLum > 0.06) {
-        col = max(col, moonCol + foamCol * 0.28);
+      // Add shoreline tangent contribution so bank foam aligns naturally with shoreline curves.
+      if (shoreEdge > 0.04) {
+        vec2 shoreTan = vec2(-shoreGrad.y, shoreGrad.x);
+        float sLen = length(shoreTan);
+        if (sLen > 0.00001) {
+          shoreTan /= sLen;
+          flowTensor += vec2(shoreTan.x * shoreTan.x - shoreTan.y * shoreTan.y, 2.0 * shoreTan.x * shoreTan.y) * (shoreEdge * 0.9);
+        }
       }
 
-      // Alpha channel encodes glyph row in AsciiPostProcess:
-      // 0.62 = Row 2 calm shaded ink & dynamic wakes, 1.0 = Row 1 rich 26-glyph moon/reflection.
-      outAlpha = (moonLum > 0.08 || refVis > 0.22) ? 1.0 : 0.62;
+      vec3 inkMid = mix(vec3(0.055, 0.105, 0.175), lin * 0.42 + vec3(0.022, 0.048, 0.088), 0.42);
+      vec3 wakeLow = vec3(0.28, 0.50, 0.76);
+      vec3 wakeBright = vec3(0.92, 0.97, 1.0);
+      vec3 foamCol = inkMid * sparseCalm
+                   + mix(wakeLow, wakeBright, clamp(brightFoamEnergy * 0.85, 0.0, 1.0))
+                     * clamp(brightFoamEnergy, 0.0, 1.18);
+
+      vec3 moonCol = mix(vec3(0.22, 0.34, 0.50), vec3(0.76, 0.84, 0.94), moonCrater) * moonLum;
+
+      col = col + foamCol + refContrib;
+      if (moonLum > 0.05) {
+        col = max(col, moonCol + foamCol * 0.25);
+      }
+
+      // Encode discrete directional Row 2 glyph code in alpha (snapped per texel in AsciiPostProcess):
+      // 0.20 = _, 0.29 = ,, 0.38 = -, 0.47 = ~, 0.56 = /, 0.65 = \, 0.74 = (, 0.83 = ), 0.98 = Row 1 moon/refl.
+      if (moonLum > 0.07 || refVis > 0.24) {
+        outAlpha = 0.98;
+      } else {
+        float tensorMag = length(flowTensor);
+        if (brightFoamEnergy > 0.12 && tensorMag > 0.02) {
+          float angle = 0.5 * atan(flowTensor.y, flowTensor.x);
+          if (abs(angle) > 1.18 || (eddyWeight > 0.30 && abs(angle) > 0.92)) {
+            outAlpha = curveSide < 0.0 ? 0.74 : 0.83; // ( or ) curving eddy
+          } else if (angle > 0.36) {
+            outAlpha = 0.56; // / diagonal current or V-wake
+          } else if (angle < -0.36) {
+            outAlpha = 0.65; // \ diagonal current or V-wake
+          } else {
+            outAlpha = brightFoamEnergy > 0.34 ? 0.47 : 0.38; // ~ or - horizontal wake
+          }
+        } else {
+          // Calm pocket: pick sparse horizontal/calm current glyph (_, ,, -, ~).
+          float calmSel = fract(calmTone * 2.1 + sin(streamCoord.y * 0.55 - uTime * 0.25) * 0.18);
+          if (calmSel > 0.72) {
+            outAlpha = 0.47; // ~
+          } else if (calmSel > 0.46) {
+            outAlpha = 0.38; // -
+          } else if (calmSel > 0.22) {
+            outAlpha = 0.29; // ,
+          } else {
+            outAlpha = 0.20; // _
+          }
+        }
+      }
     } else {
       // Hybrid Smooth + ASCII comparison mode.
-      vec3 moonCol = mix(vec3(0.24, 0.36, 0.52), vec3(0.84, 0.90, 0.98), moonCrater) * moonLum;
+      vec3 moonCol = mix(vec3(0.20, 0.32, 0.48), vec3(0.74, 0.82, 0.92), moonCrater) * moonLum;
       float moonHalo = (1.0 - smoothstep(1.3, 2.7, length(md))) * moonClip * (1.0 - bankShadow * 0.88);
-      col += vec3(0.035, 0.052, 0.075) * moonHalo;
+      col += vec3(0.025, 0.040, 0.060) * moonHalo;
       col = mix(col, max(col, moonCol), smoothstep(0.04, 0.14, moonLum));
       col += refContrib * 0.84;
 
-      float wakeGlow = (rockFoam * 0.45 + dynWake * 0.78) * max(0.35, uWakeStrength * 1.85);
-      col += vec3(0.048, 0.084, 0.130) * clamp(wakeGlow, 0.0, 1.15);
+      float wakeGlow = (rockFoam * 0.55 + dynWake * 0.90) * max(0.45, uWakeStrength * 2.0);
+      col += vec3(0.060, 0.105, 0.160) * clamp(wakeGlow, 0.0, 1.15);
       outAlpha = 1.0;
     }
 
@@ -385,6 +499,14 @@ export class WaterLayer implements IRenderLayer {
 
   private allLights: WaterLight[] = [];
   private allRocks: WaterRock[] = [];
+  private readonly nearestRocks: WaterRock[] = [];
+  private readonly nearestRockDistSq = new Float64Array(MAX_WATER_ROCKS);
+  private readonly nearestLights: WaterLight[] = [];
+  private readonly nearestLightDistSq = new Float64Array(MAX_WATER_LIGHTS);
+  private lastSortX = Number.POSITIVE_INFINITY;
+  private lastSortY = Number.POSITIVE_INFINITY;
+  private rocksDirty = true;
+  private lightsDirty = true;
   private readonly rockUniforms: THREE.Vector4[];
   private readonly wakeNodes: THREE.Vector4[];
   private readonly wakeDirs: THREE.Vector2[];
@@ -428,7 +550,7 @@ export class WaterLayer implements IRenderLayer {
         uLightCount: { value: 0 },
         uPlayerReflectionTex: { value: null },
         uScreenResolution: { value: new THREE.Vector2(1, 1) },
-        uWaterColor: { value: WaterLayer.hexToSrgb('#3b5c7a') },
+        uWaterColor: { value: WaterLayer.hexToSrgb('#122233') },
         uFlowSpeed: { value: config.waterFlowSpeed },
         uWakeStrength: { value: config.wakeStrength },
         uWaterMode: { value: config.waterMode === 'true-ascii' ? 1 : 0 },
@@ -445,10 +567,12 @@ export class WaterLayer implements IRenderLayer {
 
   public setLights(lights: WaterLight[]): void {
     this.allLights = lights;
+    this.lightsDirty = true;
   }
 
   public setRocks(rocks: WaterRock[]): void {
     this.allRocks = rocks;
+    this.rocksDirty = true;
   }
 
   public setConfig(config: Readonly<V2RenderConfig>): void {
@@ -513,6 +637,92 @@ export class WaterLayer implements IRenderLayer {
     this.wakeCursor = (this.wakeCursor + 1) % MAX_WAKE_NODES;
   }
 
+  /** Zero-allocation top-K selection of nearest river rocks into `this.nearestRocks`. */
+  private refreshNearestRocks(px: number, py: number): void {
+    const rocks = this.nearestRocks;
+    const dists = this.nearestRockDistSq;
+    rocks.length = 0;
+
+    for (let i = 0; i < this.allRocks.length; i++) {
+      const rk = this.allRocks[i];
+      const dx = rk.x - px;
+      const dy = rk.y - py;
+      const dSq = dx * dx + dy * dy;
+      const count = rocks.length;
+      if (count < MAX_WATER_ROCKS) {
+        let pos = count;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          rocks[pos] = rocks[pos - 1];
+          dists[pos] = dists[pos - 1];
+          pos--;
+        }
+        rocks[pos] = rk;
+        dists[pos] = dSq;
+      } else if (dSq < dists[MAX_WATER_ROCKS - 1]) {
+        let pos = MAX_WATER_ROCKS - 1;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          rocks[pos] = rocks[pos - 1];
+          dists[pos] = dists[pos - 1];
+          pos--;
+        }
+        rocks[pos] = rk;
+        dists[pos] = dSq;
+      }
+    }
+
+    for (let i = 0; i < rocks.length; i++) {
+      const rk = rocks[i];
+      this.rockUniforms[i].set(rk.x, rk.y, rk.radius, rk.height ?? rk.radius * 0.9);
+    }
+    this.material.uniforms.uRockCount.value = rocks.length;
+    this.rocksDirty = false;
+  }
+
+  /** Zero-allocation top-K selection of nearest water-reflected lights into `this.nearestLights`. */
+  private refreshNearestLights(px: number, py: number): void {
+    const lights = this.nearestLights;
+    const dists = this.nearestLightDistSq;
+    lights.length = 0;
+
+    for (let i = 0; i < this.allLights.length; i++) {
+      const l = this.allLights[i];
+      const dx = l.x - px;
+      const dy = l.y - py;
+      const dSq = dx * dx + dy * dy;
+      const count = lights.length;
+      if (count < MAX_WATER_LIGHTS) {
+        let pos = count;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          lights[pos] = lights[pos - 1];
+          dists[pos] = dists[pos - 1];
+          pos--;
+        }
+        lights[pos] = l;
+        dists[pos] = dSq;
+      } else if (dSq < dists[MAX_WATER_LIGHTS - 1]) {
+        let pos = MAX_WATER_LIGHTS - 1;
+        while (pos > 0 && dSq < dists[pos - 1]) {
+          lights[pos] = lights[pos - 1];
+          dists[pos] = dists[pos - 1];
+          pos--;
+        }
+        lights[pos] = l;
+        dists[pos] = dSq;
+      }
+    }
+
+    const lightVal = this.material.uniforms.uLights.value as Float32Array;
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      lightVal[i * 4 + 0] = l.x;
+      lightVal[i * 4 + 1] = l.y;
+      lightVal[i * 4 + 2] = l.radius;
+      lightVal[i * 4 + 3] = l.intensity;
+    }
+    this.material.uniforms.uLightCount.value = lights.length;
+    this.lightsDirty = false;
+  }
+
   public update(ctx: FrameContext): void {
     const px = ctx.playerPos.x;
     const py = ctx.playerPos.y;
@@ -540,23 +750,25 @@ export class WaterLayer implements IRenderLayer {
     (this.material.uniforms.uPlayerPos.value as THREE.Vector2).set(px, py);
     this.material.uniforms.uPlayerInRiver.value = inRiver ? 1.0 : 0.0;
 
-    // Upload the 12 closest rock / boulder obstacles for smooth 2D potential-flow deflection.
-    const sortedRocks = [...this.allRocks]
-      .sort((a, b) => {
-        const da = (a.x - px) * (a.x - px) + (a.y - py) * (a.y - py);
-        const db = (b.x - px) * (b.x - px) + (b.y - py) * (b.y - py);
-        return da - db;
-      })
-      .slice(0, MAX_WATER_ROCKS);
-
-    for (let i = 0; i < sortedRocks.length; i++) {
-      const rk = sortedRocks[i];
-      this.rockUniforms[i].set(rk.x, rk.y, rk.radius, rk.height ?? rk.radius * 0.9);
+    // Only refresh nearest-rock / nearest-light uniform arrays when player moves > 0.5 units
+    // or scene obstacles/lights changed (zero per-frame array/sort allocations).
+    const moveFromSortDx = px - this.lastSortX;
+    const moveFromSortDy = py - this.lastSortY;
+    const movedEnough = moveFromSortDx * moveFromSortDx + moveFromSortDy * moveFromSortDy > 0.25;
+    if (this.rocksDirty || movedEnough) {
+      this.refreshNearestRocks(px, py);
     }
-    this.material.uniforms.uRockCount.value = sortedRocks.length;
+    if (this.lightsDirty || movedEnough) {
+      this.refreshNearestLights(px, py);
+    }
+    if (movedEnough) {
+      this.lastSortX = px;
+      this.lastSortY = py;
+    }
 
     // Advect 32-node dynamic wake ring buffer downstream and curl gently around active rocks.
     const advectSpeed = (0.35 + this.waterFlowSpeed * 2.1) * dt;
+    const activeRocks = this.nearestRocks;
     for (let i = 0; i < MAX_WAKE_NODES; i++) {
       const wn = this.wakeNodes[i];
       if (wn.z > 2.8 || wn.w <= 0.001) continue;
@@ -565,8 +777,8 @@ export class WaterLayer implements IRenderLayer {
       let fx = FLOW_DIR_X;
       let fy = FLOW_DIR_Y;
 
-      for (let r = 0; r < sortedRocks.length; r++) {
-        const rk = sortedRocks[r];
+      for (let r = 0; r < activeRocks.length; r++) {
+        const rk = activeRocks[r];
         const dx = wn.x - rk.x;
         const dy = wn.y - rk.y;
         const dist = Math.hypot(dx, dy);
@@ -622,25 +834,6 @@ export class WaterLayer implements IRenderLayer {
         }
       }
     }
-
-    // Sort and cap to the 8 closest warm bank / lantern lights.
-    const sortedLights = [...this.allLights]
-      .sort((a, b) => {
-        const da = (a.x - px) * (a.x - px) + (a.y - py) * (a.y - py);
-        const db = (b.x - px) * (b.x - px) + (b.y - py) * (b.y - py);
-        return da - db;
-      })
-      .slice(0, MAX_WATER_LIGHTS);
-
-    const lightVal = this.material.uniforms.uLights.value as Float32Array;
-    for (let i = 0; i < sortedLights.length; i++) {
-      const l = sortedLights[i];
-      lightVal[i * 4 + 0] = l.x;
-      lightVal[i * 4 + 1] = l.y;
-      lightVal[i * 4 + 2] = l.radius;
-      lightVal[i * 4 + 3] = l.intensity;
-    }
-    this.material.uniforms.uLightCount.value = sortedLights.length;
   }
 
   public dispose(): void {

@@ -1,12 +1,12 @@
 import * as THREE from 'three';
-import type { IRenderLayer, InputState } from './types';
+import type { FrameContext, IRenderLayer, InputState } from './types';
 import { InputManager } from './InputManager';
 import { CollisionSystem } from './CollisionSystem';
 import { PlayerStats } from './PlayerStats';
 import { EnemyManager } from './EnemyManager';
 import { ProgressionSystem } from './ProgressionSystem';
 import { GlyphAtlas } from '../rendering/GlyphAtlas';
-import { AsciiPostProcess } from '../rendering/AsciiPostProcess';
+import { AsciiPostProcess, type AsciiPostRenderParams } from '../rendering/AsciiPostProcess';
 import {
   createV2RenderConfig,
   getLevelV2Defaults,
@@ -92,6 +92,15 @@ const LOOK_HEIGHT = 0.7;
 const SHADOW_MAP_SIZE = 2048;
 const SHADOW_FRUSTUM_HALF = 32;
 
+interface GrassShadowReceiver extends IRenderLayer {
+  setDirectionalShadow?: (
+    shadowMap: THREE.Texture | null,
+    shadowMatrix: THREE.Matrix4,
+    mapSize: THREE.Vector2,
+    bias: number,
+  ) => void;
+}
+
 export class Engine {
   public readonly atlas: GlyphAtlas;
   public readonly collision = new CollisionSystem();
@@ -132,6 +141,7 @@ export class Engine {
   public readonly progression = new ProgressionSystem();
   public readonly inventory = new InventorySystem();
   private readonly layers: IRenderLayer[] = [];
+  private readonly grassShadowReceivers: GrassShadowReceiver[] = [];
 
   // Nocturnal lighting rig.
   private readonly moonLight: THREE.DirectionalLight;
@@ -151,9 +161,24 @@ export class Engine {
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
 
   // Half-res transparent target capturing the mirrored player for the water
-  // reflection (one lightweight draw call per frame).
+  // reflection (one lightweight draw call per frame), plus pre-allocated scratch
+  // buffers to eliminate all per-frame heap allocations in render/update loops.
   private readonly playerReflectionRT: THREE.WebGLRenderTarget;
   private readonly reflectionSize = new THREE.Vector2();
+  private readonly reflPrevColor = new THREE.Color();
+  private readonly reflReflectables: THREE.Object3D[] = [];
+  private readonly reflHidden: THREE.Object3D[] = [];
+  private readonly reflMaterials: THREE.Material[] = [];
+  private readonly reflSides: THREE.Side[] = [];
+  private readonly reflScaleY: number[] = [];
+  private readonly reflPosY: number[] = [];
+  private readonly reflStack: THREE.Object3D[] = [];
+  private readonly characterObjectsScratch: THREE.Object3D[] = [];
+  private readonly worldPickScratch = { x: 0, y: 0 };
+  private readonly aimScratch = { x: 0, y: 0 };
+  private readonly postRenderParams: AsciiPostRenderParams;
+  private readonly frameCtx: FrameContext;
+  private readonly hudStateScratch: Parameters<Hud['update']>[0];
 
   // Cached raycast helpers for screen -> ground-plane picking.
   private readonly raycaster = new THREE.Raycaster();
@@ -218,7 +243,9 @@ export class Engine {
     this.container = container;
 
     this.renderer = new THREE.WebGLRenderer({ antialias: false });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // Cap internal RT pixel ratio at 1.25x: ASCII cells quantize to 4px/8px, so 2x Retina
+    // offscreen targets waste >60% GPU fill-rate with no visible gain.
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.setClearColor(0x000000, 1);
     // Every clear is managed explicitly by the multi-pass renderer so a stray
@@ -254,10 +281,12 @@ export class Engine {
     this.scene.add(this.player3D.group);
     this.weapon = new Weapon(this.player3D.handPivot);
 
-    // Half-res transparent target for the exact-height player reflection.
+    // Quarter-res transparent target for lightweight dynamic-character reflections.
     this.playerReflectionRT = new THREE.WebGLRenderTarget(1, 1, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
       format: THREE.RGBAFormat,
       depthBuffer: true,
     });
@@ -377,6 +406,56 @@ export class Engine {
     this.startScreen.show();
     this.hud.setVisible(false);
 
+    this.postRenderParams = {
+      renderer: this.renderer,
+      worldScene: this.scene,
+      worldCamera: this.camera,
+      groundObject: null,
+      waterObject: null,
+      characterObjects: this.characterObjectsScratch,
+      playerObject: this.player3D.group,
+      grassScene: this.grassScene,
+      atmoScene: this.atmoScene,
+      weatherScene: this.weatherScene,
+      overlayScene: this.overlayScene,
+      playerPos: this.playerPos,
+    };
+
+    this.frameCtx = {
+      dt: 0,
+      elapsed: 0,
+      playerPos: { x: 0, y: 0 },
+      input: this.input.getState(),
+      corruption: 0,
+      virtue: 0,
+    };
+
+    this.hudStateScratch = {
+      health: 100,
+      maxHealth: 100,
+      stamina: 200,
+      maxStamina: 200,
+      corruption: 0,
+      virtue: 0,
+      dashUnlocked: false,
+      dashReady: true,
+      dashCooldownFraction: 0,
+      dashCooldownSeconds: 0,
+      radiantUnlocked: false,
+      radiantReady: false,
+      radiantCooldownFraction: 0,
+      radiantCooldownSeconds: 0,
+      parryReady: true,
+      parryCooldownFraction: 0,
+      parryCooldownSeconds: 0,
+      flaskCharges: 0,
+      flaskMax: 0,
+      bossVisible: false,
+      bossName: '',
+      bossSubtitle: '',
+      bossHpFraction: 0,
+    };
+
     this.applyViewport();
     this.postProcess.setSize(this.renderer);
     this.camera.updateMatrixWorld(true);
@@ -386,12 +465,22 @@ export class Engine {
   public addLayer(layer: IRenderLayer): void {
     this.layers.push(layer);
     this.scene.add(layer.object3D);
+    this.postProcess.invalidateSceneCache();
   }
 
   /** Add a layer whose object renders in the separate depth-tested grass pass. */
-  public addGrassLayer(layer: IRenderLayer): void {
+  public addGrassLayer(layer: GrassShadowReceiver): void {
     this.layers.push(layer);
     this.grassScene.add(layer.object3D);
+    if (typeof layer.setDirectionalShadow === 'function') {
+      this.grassShadowReceivers.push(layer);
+      layer.setDirectionalShadow(
+        this.moonLight.shadow.map?.texture ?? null,
+        this.moonLight.shadow.matrix,
+        this.moonLight.shadow.mapSize,
+        this.moonLight.shadow.bias,
+      );
+    }
   }
 
   /** Add a layer whose object renders above the ASCII + grass composite (plus optional fog in atmoScene). */
@@ -403,9 +492,11 @@ export class Engine {
     }
   }
 
-  public removeLayer(layer: IRenderLayer & { fogObject3D?: THREE.Object3D }): void {
+  public removeLayer(layer: GrassShadowReceiver & { fogObject3D?: THREE.Object3D }): void {
     const i = this.layers.indexOf(layer);
     if (i >= 0) this.layers.splice(i, 1);
+    const gi = this.grassShadowReceivers.indexOf(layer);
+    if (gi >= 0) this.grassShadowReceivers.splice(gi, 1);
     this.scene.remove(layer.object3D);
     this.grassScene.remove(layer.object3D);
     this.weatherScene.remove(layer.object3D);
@@ -415,6 +506,7 @@ export class Engine {
     if (layer.object3D === this.groundObject) {
       this.groundObject = null;
     }
+    this.postProcess.invalidateSceneCache();
   }
 
   public setTerrain(terrain: TerrainGrid): void {
@@ -453,6 +545,7 @@ export class Engine {
     this.deathScreen.hide();
     this.hud.setVisible(true);
     this.levelManager?.loadLevel(data);
+    this.postProcess.invalidateSceneCache();
     this.closeInventory();
     this.drainGameplayInput();
   }
@@ -767,26 +860,36 @@ export class Engine {
     }
     const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
     const ndcY = -(((clientY - rect.top) / rect.height) * 2 - 1);
-    return this.ndcToWorld(ndcX, ndcY);
+    const pt = this.ndcToWorld(ndcX, ndcY);
+    return { x: pt.x, y: pt.y };
   }
 
-  /** Raycast a normalised-device point through the tilted camera onto Y = 0. */
+  /** Raycast a normalised-device point through the tilted camera onto Y = 0 (reuses scratch). */
   private ndcToWorld(ndcX: number, ndcY: number): { x: number; y: number } {
     this.ndcVec.set(ndcX, ndcY);
     this.raycaster.setFromCamera(this.ndcVec, this.camera);
     if (this.raycaster.ray.intersectPlane(this.groundPlane, this.hitVec)) {
-      return { x: this.hitVec.x, y: -this.hitVec.z };
+      this.worldPickScratch.x = this.hitVec.x;
+      this.worldPickScratch.y = -this.hitVec.z;
+    } else {
+      this.worldPickScratch.x = this.playerPos.x;
+      this.worldPickScratch.y = this.playerPos.y;
     }
-    return { x: this.playerPos.x, y: this.playerPos.y };
+    return this.worldPickScratch;
   }
 
-  /** Character roots isolated into the dedicated `charRT` by the post-process. */
-  private getCharacterObjects(): THREE.Object3D[] {
-    return [
-      this.player3D.group,
-      this.enemyLayer.object3D,
-      ...(this.levelManager?.getCharacterObjects() ?? []),
-    ];
+  /** Character roots isolated into the dedicated `charRT` by the post-process (reuses scratch). */
+  private fillCharacterObjects(): THREE.Object3D[] {
+    const out = this.characterObjectsScratch;
+    out.length = 0;
+    out.push(this.player3D.group, this.enemyLayer.object3D);
+    if (this.levelManager) {
+      const npcs = this.levelManager.getCharacterObjects();
+      for (let i = 0; i < npcs.length; i++) {
+        out.push(npcs[i]);
+      }
+    }
+    return out;
   }
 
   public start(): void {
@@ -803,28 +906,20 @@ export class Engine {
       syncV2SurfacePlayer(this.playerPos, this.camera);
 
       this.player3D.renderPortrait(this.renderer, elapsed);
-      for (const layer of this.layers) {
-        layer.preRender?.(this.renderer);
+      for (let i = 0; i < this.layers.length; i++) {
+        this.layers[i].preRender?.(this.renderer);
       }
 
       this.renderPlayerReflection();
+      this.syncGrassDirectionalShadow();
 
       // Multi-tier Engine V2.2 render pipeline: groundRT, waterBaseRT, worldRT/mask,
-      // charRT/mask, grassRT, atmoRT, black bloom, optical white bloom -> screen.
-      this.postProcess.render({
-        renderer: this.renderer,
-        worldScene: this.scene,
-        worldCamera: this.camera,
-        groundObject: this.groundObject,
-        waterObject: this.waterObject,
-        characterObjects: this.getCharacterObjects(),
-        playerObject: this.player3D.group,
-        grassScene: this.grassScene,
-        atmoScene: this.atmoScene,
-        weatherScene: this.weatherScene,
-        overlayScene: this.overlayScene,
-        playerPos: this.playerPos,
-      });
+      // charRT/mask, grassRT, half-res atmoRT, quarter-res blooms -> screen.
+      const rp = this.postRenderParams;
+      rp.groundObject = this.groundObject;
+      rp.waterObject = this.waterObject;
+      rp.characterObjects = this.fillCharacterObjects();
+      this.postProcess.render(rp);
     };
     tick();
   }
@@ -842,35 +937,47 @@ export class Engine {
     this.camera.updateProjectionMatrix();
   }
 
-  /** Resize the half-res reflection target to half the drawing buffer. */
+  /** Resize the quarter-res reflection target to 0.25x the drawing buffer. */
   private resizePlayerReflection(): void {
     this.renderer.getDrawingBufferSize(this.reflectionSize);
-    const width = Math.max(1, Math.floor(this.reflectionSize.x / 2));
-    const height = Math.max(1, Math.floor(this.reflectionSize.y / 2));
+    const width = Math.max(1, Math.floor(this.reflectionSize.x / 4));
+    const height = Math.max(1, Math.floor(this.reflectionSize.y / 4));
     this.playerReflectionRT.setSize(width, height);
   }
 
   /**
-   * Capture the player plus the nearby shoreline world models and trees,
-   * mirrored across the water plane (y = -0.05), into the half-res reflection
-   * target. Exactly one extra draw call per frame.
+   * Capture ONLY dynamic characters (Player3D + active enemies), mirrored across
+   * the water plane (y = -0.05), into the quarter-res (0.25x) reflection target.
+   * Never re-renders static world buildings/trees so reflection draw calls stay minimal.
    */
   private renderPlayerReflection(): void {
-    if (!this.waterObject) return;
+    if (!this.waterObject || !this.waterObject.visible) return;
+
+    this.renderer.getDrawingBufferSize(this.reflectionSize);
+    const targetW = Math.max(1, Math.floor(this.reflectionSize.x / 4));
+    const targetH = Math.max(1, Math.floor(this.reflectionSize.y / 4));
+    if (this.playerReflectionRT.width !== targetW || this.playerReflectionRT.height !== targetH) {
+      this.playerReflectionRT.setSize(targetW, targetH);
+    }
 
     const playerGroup = this.player3D.group;
+    const enemyGroup = this.enemyLayer.object3D;
 
-    // Reflect the player and every shoreline world model + tree; hide the flat
-    // ground/water planes, enemies and legacy billboards, but keep the lights
-    // so the mirrored silhouettes stay moonlit.
-    const reflectables: THREE.Object3D[] = [playerGroup];
-    const hidden: THREE.Object3D[] = [];
-    for (const child of this.scene.children) {
-      if (child === playerGroup) continue;
+    // Reflect ONLY dynamic characters (Player3D + enemies); hide all world geometry,
+    // ground, water, and static props while keeping scene lights active.
+    const reflectables = this.reflReflectables;
+    const hidden = this.reflHidden;
+    reflectables.length = 0;
+    hidden.length = 0;
+    if (playerGroup.visible) reflectables.push(playerGroup);
+    if (enemyGroup.visible) reflectables.push(enemyGroup);
+
+    const sceneChildren = this.scene.children;
+    for (let i = 0; i < sceneChildren.length; i++) {
+      const child = sceneChildren[i];
+      if (child === playerGroup || child === enemyGroup) continue;
       if ((child as THREE.Light).isLight) continue;
-      if (child.userData.isWorldReflection === true) {
-        reflectables.push(child);
-      } else if (child.visible) {
+      if (child.visible) {
         child.visible = false;
         hidden.push(child);
       }
@@ -878,41 +985,56 @@ export class Engine {
 
     // The mirrored meshes flip winding order, so render them double-sided to
     // avoid hollow/inside-out culling on cloaks, rooflines and canopies.
-    const sides: Array<{ material: THREE.Material; side: THREE.Side }> = [];
-    for (const reflectable of reflectables) {
-      reflectable.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
+    const mats = this.reflMaterials;
+    const sides = this.reflSides;
+    const stack = this.reflStack;
+    mats.length = 0;
+    sides.length = 0;
+    stack.length = 0;
+    for (let i = 0; i < reflectables.length; i++) {
+      stack.push(reflectables[i]);
+    }
+    while (stack.length > 0) {
+      const obj = stack.pop()!;
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh) {
         const material = mesh.material;
         if (Array.isArray(material)) {
-          for (const m of material) {
-            sides.push({ material: m, side: m.side });
-            m.side = THREE.DoubleSide;
+          for (let m = 0; m < material.length; m++) {
+            const mat = material[m];
+            mats.push(mat);
+            sides.push(mat.side);
+            mat.side = THREE.DoubleSide;
           }
         } else {
-          sides.push({ material: material, side: material.side });
+          mats.push(material);
+          sides.push(material.side);
           material.side = THREE.DoubleSide;
         }
-      });
+      }
+      const ch = obj.children;
+      for (let i = 0; i < ch.length; i++) {
+        stack.push(ch[i]);
+      }
     }
 
     const prevShadowEnabled = this.renderer.shadowMap.enabled;
     const prevTarget = this.renderer.getRenderTarget();
     const prevBackground = this.scene.background;
-    const prevColor = new THREE.Color();
-    this.renderer.getClearColor(prevColor);
+    this.renderer.getClearColor(this.reflPrevColor);
     const prevAlpha = this.renderer.getClearAlpha();
 
     // Mirror each reflectable across y = -0.05: the base lands at y = -0.10 and
     // the body extends downward by its exact height, keeping the reflection
     // bounded to the character, buildings and trees.
-    const transforms: Array<{ object: THREE.Object3D; scaleY: number; y: number }> = [];
-    for (const reflectable of reflectables) {
-      transforms.push({
-        object: reflectable,
-        scaleY: reflectable.scale.y,
-        y: reflectable.position.y,
-      });
+    const scaleY = this.reflScaleY;
+    const posY = this.reflPosY;
+    scaleY.length = reflectables.length;
+    posY.length = reflectables.length;
+    for (let i = 0; i < reflectables.length; i++) {
+      const reflectable = reflectables[i];
+      scaleY[i] = reflectable.scale.y;
+      posY[i] = reflectable.position.y;
       reflectable.scale.y = -1;
       reflectable.position.y = -0.10;
     }
@@ -926,16 +1048,24 @@ export class Engine {
     this.renderer.render(this.scene, this.camera);
 
     this.renderer.setRenderTarget(prevTarget);
-    this.renderer.setClearColor(prevColor, prevAlpha);
+    this.renderer.setClearColor(this.reflPrevColor, prevAlpha);
     this.renderer.shadowMap.enabled = prevShadowEnabled;
     this.scene.background = prevBackground;
 
-    for (const t of transforms) {
-      t.object.scale.y = t.scaleY;
-      t.object.position.y = t.y;
+    for (let i = 0; i < reflectables.length; i++) {
+      reflectables[i].scale.y = scaleY[i];
+      reflectables[i].position.y = posY[i];
     }
-    for (const s of sides) s.material.side = s.side;
-    for (const child of hidden) child.visible = true;
+    for (let i = 0; i < mats.length; i++) {
+      mats[i].side = sides[i];
+    }
+    for (let i = 0; i < hidden.length; i++) {
+      hidden[i].visible = true;
+    }
+    reflectables.length = 0;
+    hidden.length = 0;
+    mats.length = 0;
+    sides.length = 0;
 
     // Hand the fresh reflection + full-res drawing-buffer size to the water
     // shader so the screen-space UV lookup lines up exactly.
@@ -1005,17 +1135,17 @@ export class Engine {
       this.updateGameplay(dt, state);
     }
 
-    const ctx = {
-      dt,
-      elapsed,
-      playerPos: { x: this.playerPos.x, y: this.playerPos.y },
-      input: state,
-      corruption: this.progression.corruption / 100,
-      virtue: this.progression.virtue / 100,
-    };
+    const ctx = this.frameCtx;
+    ctx.dt = dt;
+    ctx.elapsed = elapsed;
+    ctx.playerPos.x = this.playerPos.x;
+    ctx.playerPos.y = this.playerPos.y;
+    ctx.input = state;
+    ctx.corruption = this.progression.corruption / 100;
+    ctx.virtue = this.progression.virtue / 100;
 
-    for (const layer of this.layers) {
-      layer.update(ctx);
+    for (let i = 0; i < this.layers.length; i++) {
+      this.layers[i].update(ctx);
     }
 
     const burst =
@@ -1249,41 +1379,43 @@ export class Engine {
         : '— Wandering Blade'
       : '— Blight Sentinel';
 
-    this.hud.update({
-      health: this.stats.health,
-      maxHealth: this.stats.maxHealth,
-      stamina: this.stats.stamina,
-      maxStamina: this.stats.maxStamina,
-      corruption: this.progression.corruption / 100,
-      virtue: this.progression.virtue / 100,
-      dashUnlocked: this.stats.isBlightDash,
-      dashReady: this.stats.dashReady,
-      dashCooldownFraction: this.stats.dashCooldownFraction,
-      dashCooldownSeconds: this.stats.dashCooldownRemaining,
-      radiantUnlocked: this.progression.virtue >= 25,
-      radiantReady:
-        this.progression.virtue >= 25 &&
-        this.radiantCooldown <= 0 &&
-        this.stats.stamina >= RADIANT_STAMINA,
-      radiantCooldownFraction: this.radiantCooldown > 0 ? this.radiantCooldown / RADIANT_COOLDOWN : 0,
-      radiantCooldownSeconds: this.radiantCooldown,
-      parryReady: this.parryCooldown <= 0 && this.stats.stamina >= PARRY_STAMINA_COST,
-      parryCooldownFraction: this.parryCooldown > 0 ? this.parryCooldown / PARRY_COOLDOWN : 0,
-      parryCooldownSeconds: this.parryCooldown,
-      flaskCharges: this.stats.potions,
-      flaskMax: this.stats.maxPotions,
-      bossVisible,
-      bossName,
-      bossSubtitle,
-      bossHpFraction: boss ? boss.hp / boss.maxHp : 0,
-    });
+    const hs = this.hudStateScratch;
+    hs.health = this.stats.health;
+    hs.maxHealth = this.stats.maxHealth;
+    hs.stamina = this.stats.stamina;
+    hs.maxStamina = this.stats.maxStamina;
+    hs.corruption = this.progression.corruption / 100;
+    hs.virtue = this.progression.virtue / 100;
+    hs.dashUnlocked = this.stats.isBlightDash;
+    hs.dashReady = this.stats.dashReady;
+    hs.dashCooldownFraction = this.stats.dashCooldownFraction;
+    hs.dashCooldownSeconds = this.stats.dashCooldownRemaining;
+    hs.radiantUnlocked = this.progression.virtue >= 25;
+    hs.radiantReady =
+      this.progression.virtue >= 25 &&
+      this.radiantCooldown <= 0 &&
+      this.stats.stamina >= RADIANT_STAMINA;
+    hs.radiantCooldownFraction = this.radiantCooldown > 0 ? this.radiantCooldown / RADIANT_COOLDOWN : 0;
+    hs.radiantCooldownSeconds = this.radiantCooldown;
+    hs.parryReady = this.parryCooldown <= 0 && this.stats.stamina >= PARRY_STAMINA_COST;
+    hs.parryCooldownFraction = this.parryCooldown > 0 ? this.parryCooldown / PARRY_COOLDOWN : 0;
+    hs.parryCooldownSeconds = this.parryCooldown;
+    hs.flaskCharges = this.stats.potions;
+    hs.flaskMax = this.stats.maxPotions;
+    hs.bossVisible = bossVisible;
+    hs.bossName = bossName;
+    hs.bossSubtitle = bossSubtitle;
+    hs.bossHpFraction = boss ? boss.hp / boss.maxHp : 0;
+    this.hud.update(hs);
     this.hud.drawPortrait(this.player3D.getPortraitPixels());
   }
 
-  /** Aim vector from the mouse cursor (world space), relative to the player. */
+  /** Aim vector from the mouse cursor (world space), relative to the player (reuses scratch). */
   private computeAim(state: InputState): { x: number; y: number } {
     const world = this.ndcToWorld(state.mouseNdc.x, state.mouseNdc.y);
-    return { x: world.x - this.playerPos.x, y: world.y - this.playerPos.y };
+    this.aimScratch.x = world.x - this.playerPos.x;
+    this.aimScratch.y = world.y - this.playerPos.y;
+    return this.aimScratch;
   }
 
   /**
@@ -1365,6 +1497,21 @@ export class Engine {
     this.moonLight.position.copy(this.moonLight.target.position).add(this.sunOffset);
     this.moonLight.target.updateMatrixWorld(true);
     this.moonLight.updateMatrixWorld(true);
+    this.moonLight.shadow.updateMatrices(this.moonLight);
+  }
+
+  /** Push the primary directional light's shadow map, projection matrix, and bias into GrassLayer each frame. */
+  private syncGrassDirectionalShadow(): void {
+    const count = this.grassShadowReceivers.length;
+    if (count === 0) return;
+    this.moonLight.shadow.updateMatrices(this.moonLight);
+    const shadowTex = this.moonLight.shadow.map?.texture ?? null;
+    const shadowMat = this.moonLight.shadow.matrix;
+    const mapSize = this.moonLight.shadow.mapSize;
+    const bias = this.moonLight.shadow.bias;
+    for (let i = 0; i < count; i++) {
+      this.grassShadowReceivers[i].setDirectionalShadow?.(shadowTex, shadowMat, mapSize, bias);
+    }
   }
 
   /** Start a dash in the current WASD direction (or toward the mouse if still). */
@@ -1827,6 +1974,7 @@ export class Engine {
   private onResize = (): void => {
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
     this.renderer.setSize(w, h);
     this.applyViewport();
     this.postProcess.setSize(this.renderer);

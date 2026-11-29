@@ -168,12 +168,18 @@ const TREE_FACTORIES: Record<TreeKind, () => THREE.Group> = {
 
 /**
  * Lift dark tree albedos so russet/umber trunks and foliage read as sculpted
- * ASCII gradients instead of black cutouts, and stop canopies from receiving
- * shadows so they cast crisp ground shadows without self-shadowing black.
+ * ASCII gradients instead of black cutouts, guarantee all trunks and canopies
+ * cast crisp directional shadows onto the meadow, and stop canopies from
+ * self-shadowing black.
  */
 function liftTreeMaterials(tree: THREE.Group, kind: TreeKind): void {
+  const shadowProxies: THREE.Mesh[] = [];
+
   tree.traverse((node) => {
     if (!(node instanceof THREE.Mesh)) return;
+    // Guarantee every tree trunk, branch, and canopy mesh casts shadows.
+    node.castShadow = true;
+
     const mat = node.material;
     const geo = node.geometry;
     const isCanopy =
@@ -192,10 +198,32 @@ function liftTreeMaterials(tree: THREE.Group, kind: TreeKind): void {
         isCharacter: false,
         isTreeCanopy: isCanopy,
       });
+
+      // If any foliage uses transparent/alpha cards, attach a non-transparent shadow proxy
+      // so the directional shadow map always receives solid canopy silhouettes.
+      if (mat.transparent && mat.opacity < 0.9) {
+        const proxyMat = new THREE.MeshBasicMaterial({
+          colorWrite: false,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const proxy = new THREE.Mesh(geo, proxyMat);
+        proxy.position.copy(node.position);
+        proxy.rotation.copy(node.rotation);
+        proxy.scale.copy(node.scale);
+        proxy.castShadow = true;
+        proxy.receiveShadow = false;
+        proxy.userData.skipDepthPrepass = true;
+        shadowProxies.push(proxy);
+      }
     }
 
     if (isCanopy) node.receiveShadow = false;
   });
+
+  for (let i = 0; i < shadowProxies.length; i++) {
+    tree.add(shadowProxies[i]);
+  }
 }
 
 /** Instantiates real 3D trees around the perimeter ring with shadow casting. */

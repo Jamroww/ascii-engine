@@ -5,14 +5,14 @@ import type { GlyphAtlasConfig } from '../core/types';
  * Engine V2.2 5-row specialized monospace ASCII ramps:
  * - Row 0: World structures / rocks / bark (coarse 1x)
  * - Row 1: 2x Character / Moon / High-detail reflections (26-glyph ramp)
- * - Row 2: Water currents, foam & wakes
+ * - Row 2: Directional water flow & wakes (cols 0..7 = _ , - ~ / \ ( ), cols 8..25 = foam fallback)
  * - Row 3: Fine micro-ASCII ground stipple (1.5x)
  * - Row 4: Ultra-fine micro-ASCII drifting fog (2x)
  */
 export const ASCII_ROWS: readonly string[] = [
   ' .:-=+*o0Q8%#MW@',
   " .',:-=+*rcunxzoO0Q8%#MW@$",
-  ' \u00b7.:;-~=+*o08Q#@',
+  '_,-~/\\() \u00b7.:;-~=+*o08Q#@~-',
   " .,:;'~-+o8Q",
   " .:'-~+*",
 ];

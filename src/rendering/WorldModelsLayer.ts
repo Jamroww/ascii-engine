@@ -355,13 +355,64 @@ function chooseWorldNormalKind(kind: EntityKind, assetId: string): {
   normalKind: ProceduralNormalKind;
   normalScale: number;
 } {
-  if (kind === 'boulder') return { normalKind: 'rock', normalScale: 1.95 };
+  if (kind === 'boulder') return { normalKind: 'rock', normalScale: 1.2 };
   if (kind === 'tree' || assetId === 'great_sunset_tree') {
-    return { normalKind: 'bark', normalScale: 1.95 };
+    return { normalKind: 'bark', normalScale: 1.15 };
   }
-  if (kind === 'npc') return { normalKind: 'armor', normalScale: 0.75 };
-  if (WOOD_ASSET_IDS.has(assetId)) return { normalKind: 'bark', normalScale: 1.65 };
-  return { normalKind: 'stone', normalScale: 1.85 };
+  if (kind === 'npc') return { normalKind: 'armor', normalScale: 0.65 };
+  if (WOOD_ASSET_IDS.has(assetId)) return { normalKind: 'bark', normalScale: 1.05 };
+  return { normalKind: 'stone', normalScale: 1.15 };
+}
+
+function configureAntialiasedNormalMap(
+  mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
+): void {
+  const map = mat.normalMap;
+  if (!map) return;
+  map.minFilter = THREE.LinearMipmapLinearFilter;
+  map.magFilter = THREE.LinearFilter;
+  map.generateMipmaps = true;
+  map.anisotropy = Math.max(map.anisotropy, 4);
+  map.needsUpdate = true;
+}
+
+function applyWorldAssetTonalCompression(
+  mat: THREE.MeshStandardMaterial | THREE.MeshPhongMaterial,
+): void {
+  const prevCompile = mat.onBeforeCompile;
+  const prevKey = mat.customProgramCacheKey;
+  mat.customProgramCacheKey = () => `${prevKey.call(mat)}|v22-asset-tonal-lod`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevCompile.call(mat, shader, renderer);
+    const tonalSnippet = `
+      {
+        vec3 assetCol = max(outgoingLight, vec3(0.0));
+        // Lift minimum shadow/backside floor so dark asset surfaces never crush below ~0.16 tonemapped luma.
+        vec3 baseTint = max(diffuseColor.rgb, vec3(0.14, 0.16, 0.18));
+        vec3 shadowFloor = mix(vec3(0.0075, 0.0085, 0.0105), baseTint * 0.036, 0.45);
+        assetCol = max(assetCol, shadowFloor);
+        // Soft highlight shoulder + 0.72 linear luma cap to recover midtone ASCII detail and stop edge flicker.
+        assetCol = assetCol / (vec3(1.0) + assetCol * 0.55);
+        float assetLuma = dot(assetCol, vec3(0.299, 0.587, 0.114));
+        if (assetLuma > 0.72) {
+          assetCol *= 0.72 / max(assetLuma, 0.001);
+        }
+        outgoingLight = assetCol;
+      }
+    `;
+    if (shader.fragmentShader.includes('#include <opaque_fragment>')) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `${tonalSnippet}\n#include <opaque_fragment>`,
+      );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <dithering_fragment>',
+        `${tonalSnippet}\n#include <dithering_fragment>`,
+      );
+    }
+  };
+  mat.needsUpdate = true;
 }
 
 function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: string): void {
@@ -404,15 +455,22 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: 
         if (hsl.l > 0.4) {
           mat.color.offsetHSL(0, -0.05, 0.1);
         }
+        if (!isNpc) {
+          mat.roughness = Math.max(mat.roughness, 0.62);
+        }
 
         // Apply V2.2 procedural normal map + outer-edge darkening + sky-bounce backside fill
         // + decoupled player proximity aura (skipping all emissive & translucent meshes).
         applyV2SurfacePatch(mat, {
           normalKind,
-          normalScale: canopy ? 0.95 : normalScale,
+          normalScale: canopy ? 0.78 : normalScale,
           isCharacter: isNpc,
           isTreeCanopy: canopy,
         });
+        configureAntialiasedNormalMap(mat);
+        if (!isNpc) {
+          applyWorldAssetTonalCompression(mat);
+        }
       }
     } else if (mat instanceof THREE.MeshPhongMaterial && !node.userData.isEmissive && !isTranslucentCanopy) {
       applyV2SurfacePatch(mat, {
@@ -421,6 +479,10 @@ function liftWorldModelMaterials(model: THREE.Group, kind: EntityKind, assetId: 
         isCharacter: isNpc,
         isTreeCanopy: false,
       });
+      configureAntialiasedNormalMap(mat);
+      if (!isNpc) {
+        applyWorldAssetTonalCompression(mat);
+      }
     }
   });
 }

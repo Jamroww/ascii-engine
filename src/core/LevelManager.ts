@@ -192,9 +192,15 @@ export class LevelManager {
   public loadLevel(data: LevelData, announce = true): void {
     this.data = data;
     this.theme = getLevelTheme(data.id);
-    // Apply an embedded palette override (Level Exporter) on top of the theme.
+    // Apply an embedded palette override (Level Exporter) on top of the theme;
+    // otherwise use the darkened midnight-navy ink water default for Act 1 Harbor.
     if (data.palette) {
       this.theme = { ...this.theme, palette: clonePalette(data.palette) };
+    } else if (data.id === 'act1_harbor') {
+      this.theme = {
+        ...this.theme,
+        palette: { ...clonePalette(this.theme.palette), waterColor: '#122233' },
+      };
     }
     // Register any embedded custom PNG assets so they appear in the library.
     if (data.customAssets) {

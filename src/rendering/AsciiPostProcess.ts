@@ -112,6 +112,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
+  // Soft ceiling for glyph-index selection so peak highlights settle smoothly on top glyphs
+  // instead of flickering between the top 2-3 characters.
+  float glyphShoulder(float luma) {
+    return luma / (1.0 + luma * 0.25);
+  }
+
   float staticHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
   }
@@ -148,6 +154,12 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     return clamp(px / uResolution, vec2(0.5) / uResolution, vec2(1.0) - vec2(0.5) / uResolution);
   }
 
+  // Exact texel-center UV for discrete directional alpha codes in waterBaseRT (zero linear bleed).
+  vec2 snapPx(vec2 px) {
+    vec2 clamped = floor(clamp(px, vec2(0.0), max(vec2(0.0), uResolution - vec2(1.0))));
+    return (clamped + vec2(0.5)) / max(uResolution, vec2(1.0));
+  }
+
   // Quantize each tier's cell size to exact integer pixels (>= 2px) so grid
   // boundaries never swim across fractional pixels during movement.
   vec2 quantizeCell(vec2 rawCell) {
@@ -179,7 +191,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   }
 
   // 2x2 sub-pixel MSAA integration eliminates stroke pulsing during continuous sub-pixel panning.
-  float sampleGlyphAA(float rowIdx, float colIdx, vec2 cellUv, vec2 cellSize) {
+  float sampleGlyphAASmooth(float rowIdx, float colIdx, vec2 cellUv, vec2 cellSize, float smoothing) {
     vec2 d = 0.25 / max(cellSize, vec2(1.0));
     float rawA = (
       sampleGlyphRaw(rowIdx, colIdx, cellUv + vec2(-d.x, -d.y)) +
@@ -189,19 +201,35 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     ) * 0.25;
     float crispA = smoothstep(0.38, 0.58, rawA);
     float smoothA = smoothstep(0.14, 0.76, rawA);
-    return mix(crispA, smoothA, clamp(uGlyphSmoothing, 0.0, 1.0));
+    return mix(crispA, smoothA, clamp(smoothing, 0.0, 1.0));
   }
 
-  // Narrow anti-pop transition prevents single-frame character flickers when luminance settles.
-  float sampleGlyph(float rowIdx, float mappedLuma, vec2 cellUv, vec2 cellSize) {
+  float sampleGlyphAA(float rowIdx, float colIdx, vec2 cellUv, vec2 cellSize) {
+    return sampleGlyphAASmooth(rowIdx, colIdx, cellUv, cellSize, uGlyphSmoothing);
+  }
+
+  // Configurable anti-pop transition prevents single-frame character flickers when luminance crosses glyph steps.
+  float sampleGlyphSmooth(
+    float rowIdx,
+    float mappedLuma,
+    vec2 cellUv,
+    vec2 cellSize,
+    float smoothing,
+    float bandLo,
+    float bandHi
+  ) {
     float f = clamp(mappedLuma, 0.0, 1.0) * (uAtlasGrid.x - 1.0);
     float c0 = floor(f);
     float c1 = min(uAtlasGrid.x - 1.0, c0 + 1.0);
-    float edgeBlend = smoothstep(0.36, 0.64, fract(f)) * clamp(uGlyphSmoothing, 0.0, 1.0);
-    float a0 = sampleGlyphAA(rowIdx, c0, cellUv, cellSize);
+    float edgeBlend = smoothstep(bandLo, bandHi, fract(f)) * clamp(smoothing, 0.0, 1.0);
+    float a0 = sampleGlyphAASmooth(rowIdx, c0, cellUv, cellSize, smoothing);
     if (edgeBlend < 0.005) return a0;
-    float a1 = sampleGlyphAA(rowIdx, c1, cellUv, cellSize);
+    float a1 = sampleGlyphAASmooth(rowIdx, c1, cellUv, cellSize, smoothing);
     return mix(a0, a1, edgeBlend);
+  }
+
+  float sampleGlyph(float rowIdx, float mappedLuma, vec2 cellUv, vec2 cellSize) {
+    return sampleGlyphSmooth(rowIdx, mappedLuma, cellUv, cellSize, uGlyphSmoothing, 0.36, 0.64);
   }
 
   void main() {
@@ -212,14 +240,14 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     vec3 groundSmoothOut = mix(uBgColor, groundSample.rgb, groundSample.a);
 
     // ------------------------------------------------------------
-    // 2. CALM 8px WORLD-LOCKED ASCII RIVER + SMOOTH MIDNIGHT-SLATE BACKING
+    // 2. COARSE WORLD-LOCKED DIRECTIONAL ASCII RIVER (11px) OVER NEAR-BLACK BASE (#03060a)
     // ------------------------------------------------------------
     vec4 waterBaseSample = texture2D(uWaterBaseTex, vUv);
-    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.12);
-    bool isWaterPixel = waterBaseSample.a > 0.15;
+    vec3 waterSmoothCol = tonemap(waterBaseSample.rgb * 1.05);
+    bool isWaterPixel = waterBaseSample.a > 0.14;
 
-    vec3 waterVoidBg = mix(vec3(0.004, 0.009, 0.017), uBgColor, 0.35);
-    vec3 waterBacking = mix(waterVoidBg, waterSmoothCol * 0.78, 0.82);
+    vec3 waterVoidBg = vec3(0.0118, 0.0235, 0.0392); // #03060a near-black water base
+    vec3 waterBacking = mix(waterVoidBg, waterSmoothCol * 0.26, 0.34);
     vec3 waterAsciiOut = waterBacking;
     bool isWaterAsciiCell = false;
 
@@ -228,41 +256,67 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       vec2 waCellUv;
       vec2 waBase;
       evalLockedGrid(uWorldAnchorPx, waCellSize, waCellUv, waBase);
-      vec2 waOff = waCellSize * 0.22;
+      vec2 waOff = waCellSize * 0.24;
 
-      vec4 wa0 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x, -waOff.y)));
-      vec4 wa1 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x, -waOff.y)));
-      vec4 wa2 = texture2D(uWaterBaseTex, clampPx(waBase + vec2(-waOff.x,  waOff.y)));
-      vec4 wa3 = texture2D(uWaterBaseTex, clampPx(waBase + vec2( waOff.x,  waOff.y)));
+      // Exact texel-center taps prevent LinearFilter from blending discrete directional alpha codes.
+      vec4 wa0 = texture2D(uWaterBaseTex, snapPx(waBase + vec2(-waOff.x, -waOff.y)));
+      vec4 wa1 = texture2D(uWaterBaseTex, snapPx(waBase + vec2( waOff.x, -waOff.y)));
+      vec4 wa2 = texture2D(uWaterBaseTex, snapPx(waBase + vec2(-waOff.x,  waOff.y)));
+      vec4 wa3 = texture2D(uWaterBaseTex, snapPx(waBase + vec2( waOff.x,  waOff.y)));
 
-      float v0 = step(0.15, wa0.a);
-      float v1 = step(0.15, wa1.a);
-      float v2 = step(0.15, wa2.a);
-      float v3 = step(0.15, wa3.a);
+      float v0 = step(0.14, wa0.a);
+      float v1 = step(0.14, wa1.a);
+      float v2 = step(0.14, wa2.a);
+      float v3 = step(0.14, wa3.a);
       float vSum = v0 + v1 + v2 + v3;
 
       isWaterAsciiCell = true;
       if (vSum >= 1.0) {
         vec3 waLin = (wa0.rgb * v0 + wa1.rgb * v1 + wa2.rgb * v2 + wa3.rgb * v3) / max(vSum, 1.0);
-        // Alpha channel encodes glyph row cleanly (1.0 = Row 1 cratered moon / planar reflection,
-        // 0.62 = Row 2 calm shaded ink & dynamic wakes), avoiding luminance-threshold flickering.
-        float maxAlpha = max(max(wa0.a, wa1.a), max(wa2.a, wa3.a));
-        bool isHighDetailWater = maxAlpha > 0.85;
 
-        vec3 waTn = tonemap(waLin * (isHighDetailWater ? 1.28 : 1.36));
+        // Pick the directional glyph code from the brightest valid tap inside the coarse cell
+        // so curving rock/player wake arcs never break up across 10-12px cells.
+        float l0 = v0 > 0.5 ? dot(wa0.rgb, LUMA) : -1.0;
+        float l1 = v1 > 0.5 ? dot(wa1.rgb, LUMA) : -1.0;
+        float l2 = v2 > 0.5 ? dot(wa2.rgb, LUMA) : -1.0;
+        float l3 = v3 > 0.5 ? dot(wa3.rgb, LUMA) : -1.0;
+        float bestL = l0;
+        float bestAlpha = wa0.a;
+        vec3 bestRgb = wa0.rgb;
+        if (l1 > bestL) { bestL = l1; bestAlpha = wa1.a; bestRgb = wa1.rgb; }
+        if (l2 > bestL) { bestL = l2; bestAlpha = wa2.a; bestRgb = wa2.rgb; }
+        if (l3 > bestL) { bestL = l3; bestAlpha = wa3.a; bestRgb = wa3.rgb; }
+
+        // Preserve peak wake energy while averaging calm pockets smoothly.
+        vec3 waPeakLin = mix(waLin, max(waLin, bestRgb), 0.65);
+        bool isHighDetailWater = bestAlpha > 0.90;
+
+        vec3 waTn = tonemap(waPeakLin * (isHighDetailWater ? 1.18 : 1.38));
         float waL = dot(waTn, LUMA);
-        float wBP = isHighDetailWater ? max(0.035, uBlackPoint * 0.65) : 0.025;
-        float glyphVis = smoothstep(wBP, wBP + 0.045, waL);
+        float dirCol = clamp(floor((bestAlpha - 0.155) / 0.09), 0.0, 7.0);
+        bool isActiveWake = (!isHighDetailWater) && (dirCol >= 3.5);
+
+        // Keep calm pockets dark & sparse; let bright curving wakes & eddies pop cleanly.
+        float wBP = isHighDetailWater
+          ? max(0.035, uBlackPoint * 0.65)
+          : (isActiveWake ? 0.045 : 0.095);
+        float glyphVis = smoothstep(wBP, wBP + (isActiveWake ? 0.05 : 0.08), waL);
 
         if (glyphVis > 0.005) {
-          float wMapped = clamp((waL - wBP) / max(0.08, 0.86 - wBP), 0.0, 1.0);
-          float wRow = isHighDetailWater ? 1.0 : 2.0;
-          float waGlyph = sampleGlyph(wRow, wMapped, waCellUv, waCellSize);
+          float waLGlyph = glyphShoulder(waL);
+          float wMapped = clamp((waLGlyph - wBP) / max(0.08, 0.72 - wBP), 0.0, 1.0);
+          float waGlyph = isHighDetailWater
+            ? sampleGlyph(1.0, wMapped, waCellUv, waCellSize)
+            : sampleGlyphAA(2.0, dirCol, waCellUv, waCellSize);
           vec3 chroma = waTn / max(max(waTn.r, max(waTn.g, waTn.b)), 0.001);
-          vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.24 : 0.34);
-          fg = mix(fg, vec3(0.92, 0.96, 1.0), smoothstep(0.70, 0.95, waL));
-          fg *= mix(0.42, 1.18, pow(wMapped, 1.05));
-          float glyphOpacity = isHighDetailWater ? 0.88 : mix(0.46, 0.92, smoothstep(0.18, 0.65, wMapped));
+          vec3 fg = mix(waTn, chroma, isHighDetailWater ? 0.22 : 0.36);
+          fg = mix(fg, vec3(0.92, 0.96, 1.0), smoothstep(isHighDetailWater ? 0.78 : 0.64, 0.95, waL));
+          fg *= isHighDetailWater
+            ? mix(0.40, 1.04, pow(wMapped, 1.08))
+            : mix(0.32, 1.24, pow(wMapped, 1.02));
+          float glyphOpacity = isHighDetailWater
+            ? 0.86
+            : (isActiveWake ? mix(0.55, 0.96, smoothstep(0.10, 0.55, wMapped)) : mix(0.22, 0.68, wMapped));
           waterAsciiOut = mix(waterBacking, fg, waGlyph * glyphVis * glyphOpacity);
         }
       }
@@ -326,11 +380,18 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     if (isSolidWorld || isTranslucentWorld) {
       vec3 wTn = tonemap(wCol * 1.18);
       float wL = dot(wTn, LUMA);
+      // Guarantee solid world assets never crush into featureless black holes below ~0.16 luma.
+      if (isSolidWorld && wL < 0.16 && wAlpha > 0.35) {
+        float liftFactor = 0.16 / max(wL, 0.04);
+        wTn = mix(vec3(0.14, 0.16, 0.18), wTn * liftFactor, smoothstep(0.02, 0.10, wL));
+        wL = dot(wTn, LUMA);
+      }
       vec3 cellBacking = isSolidWorld ? mix(vec3(0.012, 0.015, 0.020), uBgColor, 0.55) : bg;
       vec3 worldAsciiOut = cellBacking;
 
       if (wL >= uBlackPoint) {
-        float mapped = clamp((wL - uBlackPoint) / max(0.05, 0.92 - uBlackPoint), 0.0, 1.0);
+        float wLGlyph = glyphShoulder(wL);
+        float mapped = clamp((wLGlyph - uBlackPoint) / max(0.05, 0.76 - uBlackPoint), 0.0, 1.0);
         float gAlpha = sampleGlyph(0.0, mapped, wCellUv, wCellSize);
         vec3 chroma = wTn / max(max(wTn.r, max(wTn.g, wTn.b)), 0.001);
         vec3 fg = mix(wTn, chroma, 0.34);
@@ -352,7 +413,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     //    Enemies / NPCs (charMask.g <= 0.75) -> world-locked uWorldAnchorPx
     // ------------------------------------------------------------
     vec2 cCellSize = quantizeCell(uCharCell);
-    vec2 cOff = cCellSize * 0.22;
+    vec2 cOff = cCellSize * 0.25;
 
     vec2 pCellUv;
     vec2 pBase;
@@ -396,6 +457,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       )
     );
 
+    // 2x2 sub-cell box filter across charRT (LinearFilter) to smooth sharp moving highlights.
     vec4 cS0 = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x, -cOff.y)));
     vec4 cS1 = texture2D(uCharTex, clampPx(cBase + vec2( cOff.x, -cOff.y)));
     vec4 cS2 = texture2D(uCharTex, clampPx(cBase + vec2(-cOff.x,  cOff.y)));
@@ -405,19 +467,32 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
     bool isSolidChar = (cMaskPresent > 0.22) && (cAlpha > 0.12);
     bool isCharVfx = (!isSolidChar) && (cAlpha > 0.04);
+    float charSmooth = clamp(uGlyphSmoothing + 0.20, 0.0, 1.0);
 
     if (isSolidChar) {
-      vec3 cTn = tonemap(cSum * 0.25 * 1.40);
+      vec3 cAvg = cSum * 0.25;
+      // Gentle specular shoulder on enemy/NPC armor (e.g. The Ronin) so moving blades and
+      // shoulders transition smoothly across 2x world-locked cells without glyph popping.
+      if (!isPlayerChar) {
+        float rawLuma = dot(cAvg, LUMA);
+        if (rawLuma > 0.001) {
+          float shoulderLuma = rawLuma / (1.0 + rawLuma * 0.35);
+          cAvg *= shoulderLuma / rawLuma;
+        }
+      }
+
+      vec3 cTn = tonemap(cAvg * 1.40);
       float cL = dot(cTn, LUMA);
       vec3 inkBg = vec3(0.010, 0.012, 0.016);
       float cBP = uBlackPoint * 0.72;
 
       if (cL >= cBP) {
-        float mapped = clamp((cL - cBP) / max(0.05, 0.88 - cBP), 0.0, 1.0);
-        float gAlpha = sampleGlyph(1.0, mapped, cCellUv, cCellSize);
+        float cLGlyph = glyphShoulder(cL);
+        float mapped = clamp((cLGlyph - cBP) / max(0.05, 0.74 - cBP), 0.0, 1.0);
+        float gAlpha = sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78);
         vec3 chroma = cTn / max(max(cTn.r, max(cTn.g, cTn.b)), 0.001);
         vec3 fg = mix(cTn, chroma, 0.28);
-        fg = mix(fg, vec3(1.0), smoothstep(0.68, 0.92, cL));
+        fg = mix(fg, vec3(1.0), smoothstep(isPlayerChar ? 0.68 : 0.74, 0.96, cL));
         fg *= mix(0.28, 1.24, pow(mapped, 1.06));
         comp = mix(inkBg, fg, gAlpha);
       } else {
@@ -427,8 +502,8 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
       // Translucent combat rings / shockwaves / telegraphs preserve clean transparency over ground.
       vec3 vfxTn = tonemap(cSum * 0.25 * 1.45);
       float vfxL = dot(vfxTn, LUMA);
-      float mapped = clamp(vfxL, 0.0, 1.0);
-      float gAlpha = sampleGlyph(1.0, mapped, cCellUv, cCellSize);
+      float mapped = clamp(glyphShoulder(vfxL) / 0.80, 0.0, 1.0);
+      float gAlpha = sampleGlyphSmooth(1.0, mapped, cCellUv, cCellSize, charSmooth, 0.22, 0.78);
       comp = mix(comp, comp + vfxTn * 1.15, clamp(cAlpha * (0.45 + 0.55 * gAlpha), 0.0, 0.92));
     }
 
@@ -477,7 +552,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-// Optical White Bloom bright-pass extract (4-tap box/tent downsample + soft knee).
+// Optical White Bloom bright-pass extract (Karis-weighted 4-tap downsample + 1.15 peak clamp + soft knee).
 const WHITE_BRIGHT_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -486,16 +561,26 @@ const WHITE_BRIGHT_FRAGMENT_SHADER = /* glsl */ `
   uniform float uThreshold;
   const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 
+  vec3 clampTapLuma(vec3 col) {
+    float l = dot(col, LUMA);
+    return l > 1.15 ? col * (1.15 / l) : col;
+  }
+
   void main() {
-    // 4-tap box downsample across the full 4x4 full-res block (each linear tap integrates a 2x2
-    // quadrant, equivalent to +/-0.5 half-res texel offsets) so small flowers, specular glints,
-    // and water highlights never pulse as they cross quarter-res pixel boundaries.
+    // Karis-weighted 4-tap downsample across the 4x4 full-res block: clamping each tap to
+    // <= 1.15 luma and weighting by 1/(1+luma) stops single bright white pixels or dewdrops
+    // from flashing quarter-res bloom blocks during movement.
     vec2 off = vec2(1.0) / max(uResolution, vec2(1.0));
-    vec3 c0 = texture2D(uInputTex, clamp(vUv + vec2(-off.x, -off.y), vec2(0.0), vec2(1.0))).rgb;
-    vec3 c1 = texture2D(uInputTex, clamp(vUv + vec2( off.x, -off.y), vec2(0.0), vec2(1.0))).rgb;
-    vec3 c2 = texture2D(uInputTex, clamp(vUv + vec2(-off.x,  off.y), vec2(0.0), vec2(1.0))).rgb;
-    vec3 c3 = texture2D(uInputTex, clamp(vUv + vec2( off.x,  off.y), vec2(0.0), vec2(1.0))).rgb;
-    vec3 c = (c0 + c1 + c2 + c3) * 0.25;
+    vec3 c0 = clampTapLuma(texture2D(uInputTex, clamp(vUv + vec2(-off.x, -off.y), vec2(0.0), vec2(1.0))).rgb);
+    vec3 c1 = clampTapLuma(texture2D(uInputTex, clamp(vUv + vec2( off.x, -off.y), vec2(0.0), vec2(1.0))).rgb);
+    vec3 c2 = clampTapLuma(texture2D(uInputTex, clamp(vUv + vec2(-off.x,  off.y), vec2(0.0), vec2(1.0))).rgb);
+    vec3 c3 = clampTapLuma(texture2D(uInputTex, clamp(vUv + vec2( off.x,  off.y), vec2(0.0), vec2(1.0))).rgb);
+
+    float w0 = 1.0 / (1.0 + dot(c0, LUMA));
+    float w1 = 1.0 / (1.0 + dot(c1, LUMA));
+    float w2 = 1.0 / (1.0 + dot(c2, LUMA));
+    float w3 = 1.0 / (1.0 + dot(c3, LUMA));
+    vec3 c = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 0.0001);
 
     float luma = dot(c, LUMA);
     float knee = smoothstep(max(0.0, uThreshold - 0.12), uThreshold + 0.18, luma);
@@ -528,8 +613,6 @@ const FINAL_FRAGMENT_SHADER = /* glsl */ `
     vec3 bloom = texture2D(uWhiteBloomTex, vUv).rgb;
 
     vec3 outCol = base + bloom * uWhiteBloomStrength * uBloomTint;
-    float vig = 1.0 - smoothstep(0.56, 1.28, length((vUv - 0.5) * vec2(1.32, 1.08)));
-    outCol *= mix(0.84, 1.0, vig);
     gl_FragColor = vec4(outCol, 1.0);
   }
 `;
@@ -588,9 +671,37 @@ export class AsciiPostProcess {
   private readonly projVec = new THREE.Vector3();
   private readonly rayNear = new THREE.Vector3();
   private readonly rayFar = new THREE.Vector3();
+  private readonly groundOriginScratch = new THREE.Vector2();
+  private readonly groundXScratch = new THREE.Vector2();
+  private readonly groundYScratch = new THREE.Vector2();
   private readonly drawSize = new THREE.Vector2();
   private readonly clearColorScratch = new THREE.Color();
-  private readonly skipDepthMeshes: THREE.Object3D[] = [];
+
+  // Cached scene visibility partition (rebuilt only on level load / entity add-remove)
+  // and reusable scratch arrays so render() performs zero per-frame allocations or full traversals.
+  private sceneCacheValid = false;
+  private cachedScene: THREE.Scene | null = null;
+  private cachedTopChildCount = -1;
+  private cachedGroundObj: THREE.Object3D | null = null;
+  private cachedWaterObj: THREE.Object3D | null = null;
+  private readonly cachedCharObjs: THREE.Object3D[] = [];
+  private readonly cachedWorldTopRoots: THREE.Object3D[] = [];
+  private readonly cachedWorldTopChildCounts: number[] = [];
+  private readonly cachedNonCharRoots: THREE.Object3D[] = [];
+  private readonly cachedCharAncestors: THREE.Object3D[] = [];
+  private readonly cachedCharAncestorCounts: number[] = [];
+  private readonly cachedCharAncestorFirst: Array<THREE.Object3D | null> = [];
+  private readonly cachedCharAncestorLast: Array<THREE.Object3D | null> = [];
+  private readonly charRootSet = new Set<THREE.Object3D>();
+  private readonly charAncestorSet = new Set<THREE.Object3D>();
+
+  private readonly activeSkipDepthMeshes: THREE.Object3D[] = [];
+  private readonly prevCharVisible: boolean[] = [];
+  private readonly npcRoots: THREE.Object3D[] = [];
+  private readonly npcVis: boolean[] = [];
+  private readonly hiddenScratch: THREE.Object3D[] = [];
+  private readonly hiddenTransChar: THREE.Object3D[] = [];
+  private readonly traverseStack: THREE.Object3D[] = [];
 
   private config: V2RenderConfig;
 
@@ -600,12 +711,16 @@ export class AsciiPostProcess {
     const linearDepth: THREE.RenderTargetOptions = {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
       format: THREE.RGBAFormat,
       depthBuffer: true,
     };
     const flatLinear: THREE.RenderTargetOptions = {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
       format: THREE.RGBAFormat,
       depthBuffer: false,
     };
@@ -677,7 +792,7 @@ export class AsciiPostProcess {
         uResolution: { value: new THREE.Vector2(1, 1) },
         uWorldCell: { value: new THREE.Vector2(4, 6) },
         uGroundCell: { value: new THREE.Vector2(3, 4) },
-        uWaterCell: { value: new THREE.Vector2(8, 11) },
+        uWaterCell: { value: new THREE.Vector2(11, 16) },
         uCharCell: { value: new THREE.Vector2(2, 3) },
         uFogCell: { value: new THREE.Vector2(8, 11) },
         uWorldAnchorPx: { value: new THREE.Vector2(0, 0) },
@@ -820,10 +935,10 @@ export class AsciiPostProcess {
     const gX = quantize(wX / c.groundDensity, 2);
     const gY = quantize(wY / c.groundDensity, 3);
 
-    // Lock water and static moss/mist overlay to a clean 8px world-locked grid (no 2.3px sub-pixel flicker).
-    const waterCellSize = 8.0;
-    const waX = quantize(waterCellSize * dpr, 8);
-    const waY = quantize(waterCellSize * 1.42 * dpr, 11);
+    // Coarse world-locked directional ASCII water grid (11px — ~half fidelity of 4px world grid).
+    const waterCellSize = 11.0;
+    const waX = quantize(waterCellSize * dpr, 10);
+    const waY = quantize(waterCellSize * 1.42 * dpr, 14);
 
     const staticMistCellSize = 8.0;
     const fX = quantize(staticMistCellSize * dpr, 8);
@@ -850,7 +965,10 @@ export class AsciiPostProcess {
     this.charRT.setSize(width, height);
     this.charMaskRT.setSize(width, height);
     this.grassRT.setSize(width, height);
-    this.atmoRT.setSize(width, height);
+    // Smooth unquantized drifting fog runs at half-res (0.5x), cutting its fill-rate by 75%.
+    const halfWidth = Math.max(1, Math.floor(width / 2));
+    const halfHeight = Math.max(1, Math.floor(height / 2));
+    this.atmoRT.setSize(halfWidth, halfHeight);
     this.compositeRT.setSize(width, height);
 
     const bloomWidth = Math.max(1, Math.floor(width / 4));
@@ -905,20 +1023,26 @@ export class AsciiPostProcess {
    * (for float32 precision) and lets the fragment shader apply `mod(uWorldAnchorPx, tierCell)`
    * independently per tier.
    */
-  /** Intersect an orthographic camera NDC coordinate with the y = 0 ground plane. */
+  /** Mark the cached scene visibility partition dirty (call after level load or entity add/remove). */
+  public invalidateSceneCache(): void {
+    this.sceneCacheValid = false;
+  }
+
+  /** Intersect an orthographic camera NDC coordinate with the y = 0 ground plane (zero allocations). */
   private intersectGroundXZ(
     camera: THREE.OrthographicCamera,
     ndcX: number,
     ndcY: number,
-  ): [number, number] {
+    out: THREE.Vector2,
+  ): void {
     this.rayNear.set(ndcX, ndcY, -1).unproject(camera);
     this.rayFar.set(ndcX, ndcY, 1).unproject(camera);
     const dy = this.rayFar.y - this.rayNear.y;
     const t = Math.abs(dy) > 1e-6 ? -this.rayNear.y / dy : 0;
-    return [
+    out.set(
       this.rayNear.x + t * (this.rayFar.x - this.rayNear.x),
       this.rayNear.z + t * (this.rayFar.z - this.rayNear.z),
-    ];
+    );
   }
 
   private updateGridLockOffsets(
@@ -930,12 +1054,14 @@ export class AsciiPostProcess {
     worldCamera.updateMatrixWorld(true);
 
     // Always update orthographic screen->ground XZ affine basis for the static 8px mist mask.
-    const [ox, oz] = this.intersectGroundXZ(worldCamera, 0, 0);
-    const [xx, xz] = this.intersectGroundXZ(worldCamera, 1, 0);
-    const [yx, yz] = this.intersectGroundXZ(worldCamera, 0, 1);
+    this.intersectGroundXZ(worldCamera, 0, 0, this.groundOriginScratch);
+    this.intersectGroundXZ(worldCamera, 1, 0, this.groundXScratch);
+    this.intersectGroundXZ(worldCamera, 0, 1, this.groundYScratch);
+    const ox = this.groundOriginScratch.x;
+    const oz = this.groundOriginScratch.y;
     (u.uGroundOriginXZ.value as THREE.Vector2).set(ox, oz);
-    (u.uGroundDxXZ.value as THREE.Vector2).set(xx - ox, xz - oz);
-    (u.uGroundDyXZ.value as THREE.Vector2).set(yx - ox, yz - oz);
+    (u.uGroundDxXZ.value as THREE.Vector2).set(this.groundXScratch.x - ox, this.groundXScratch.y - oz);
+    (u.uGroundDyXZ.value as THREE.Vector2).set(this.groundYScratch.x - ox, this.groundYScratch.y - oz);
 
     if (this.config.gridLockMode !== 'entity-world') {
       (u.uWorldAnchorPx.value as THREE.Vector2).set(0, 0);
@@ -983,66 +1109,210 @@ export class AsciiPostProcess {
     (u.uCharAnchorPx.value as THREE.Vector2).set(cPx, cPy);
   }
 
-  /** Gather currently-visible meshes flagged to skip depth prepass / solid mask. */
-  private collectSkipDepthPrepass(worldScene: THREE.Scene): void {
-    this.skipDepthMeshes.length = 0;
-    worldScene.traverse((obj) => {
-      if (obj.visible && obj.userData.skipDepthPrepass === true) {
-        this.skipDepthMeshes.push(obj);
-      }
-    });
-  }
-
-  /** True when `obj` is one of the given roots or a descendant of one. */
-  private isInRootSet(obj: THREE.Object3D, roots: Set<THREE.Object3D>): boolean {
-    let p: THREE.Object3D | null = obj;
-    while (p) {
-      if (roots.has(p)) return true;
-      p = p.parent;
+  /** O(1) check whether the cached scene visibility lists are still in sync with `worldScene`. */
+  private isSceneCacheCurrent(
+    worldScene: THREE.Scene,
+    groundObject: THREE.Object3D | null,
+    waterObject: THREE.Object3D | null,
+    characterObjects: THREE.Object3D[],
+  ): boolean {
+    if (!this.sceneCacheValid) return false;
+    if (this.cachedScene !== worldScene) return false;
+    if (this.cachedTopChildCount !== worldScene.children.length) return false;
+    if (this.cachedGroundObj !== groundObject || this.cachedWaterObj !== waterObject) return false;
+    if (this.cachedCharObjs.length !== characterObjects.length) return false;
+    for (let i = 0; i < characterObjects.length; i++) {
+      if (this.cachedCharObjs[i] !== characterObjects[i]) return false;
     }
-    return false;
-  }
-
-  /** Hide all visible renderables in `worldScene` except lights and `keepRoots`. */
-  private hideExcept(worldScene: THREE.Scene, keepRoots: Set<THREE.Object3D>): THREE.Object3D[] {
-    const hidden: THREE.Object3D[] = [];
-    worldScene.traverse((obj) => {
-      if (obj === worldScene) return;
-      if ((obj as THREE.Light).isLight) return;
-      if (this.isInRootSet(obj, keepRoots)) return;
-      const renderable = obj as THREE.Object3D & {
-        isMesh?: boolean;
-        isLine?: boolean;
-        isPoints?: boolean;
-        isSprite?: boolean;
-      };
-      if (obj.visible && (renderable.isMesh || renderable.isLine || renderable.isPoints || renderable.isSprite)) {
-        obj.visible = false;
-        hidden.push(obj);
+    for (let i = 0; i < this.cachedCharAncestors.length; i++) {
+      const anc = this.cachedCharAncestors[i];
+      const len = anc.children.length;
+      if (len !== this.cachedCharAncestorCounts[i]) return false;
+      const first = len > 0 ? anc.children[0] : null;
+      const last = len > 0 ? anc.children[len - 1] : null;
+      if (first !== this.cachedCharAncestorFirst[i] || last !== this.cachedCharAncestorLast[i]) {
+        return false;
       }
-    });
-    return hidden;
+    }
+    for (let i = 0; i < this.cachedWorldTopRoots.length; i++) {
+      if (this.cachedWorldTopRoots[i].children.length !== this.cachedWorldTopChildCounts[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
-  /** Hide transparent meshes inside `roots` during opaque silhouette mask passes. */
-  private hideTransparentInRoots(roots: THREE.Object3D[]): THREE.Object3D[] {
-    const hidden: THREE.Object3D[] = [];
-    for (const root of roots) {
-      root.traverse((obj) => {
-        if (!obj.visible) return;
-        const mesh = obj as THREE.Mesh;
-        if (!mesh.isMesh) return;
+  /**
+   * Rebuild cached visibility lists once after level load / entity edits.
+   * Eliminates 5+ full-scene `.traverse()` calls and temporary Set/Array allocations every frame.
+   */
+  private rebuildSceneCache(
+    worldScene: THREE.Scene,
+    groundObject: THREE.Object3D | null,
+    waterObject: THREE.Object3D | null,
+    characterObjects: THREE.Object3D[],
+  ): void {
+    this.cachedScene = worldScene;
+    this.cachedTopChildCount = worldScene.children.length;
+    this.cachedGroundObj = groundObject;
+    this.cachedWaterObj = waterObject;
+
+    this.cachedCharObjs.length = characterObjects.length;
+    this.charRootSet.clear();
+    this.charAncestorSet.clear();
+    for (let i = 0; i < characterObjects.length; i++) {
+      const co = characterObjects[i];
+      this.cachedCharObjs[i] = co;
+      this.charRootSet.add(co);
+      let p = co.parent;
+      while (p && p !== worldScene) {
+        this.charAncestorSet.add(p);
+        p = p.parent;
+      }
+    }
+
+    this.cachedCharAncestors.length = 0;
+    this.cachedCharAncestorCounts.length = 0;
+    this.cachedCharAncestorFirst.length = 0;
+    this.cachedCharAncestorLast.length = 0;
+    for (const anc of this.charAncestorSet) {
+      this.cachedCharAncestors.push(anc);
+      const len = anc.children.length;
+      this.cachedCharAncestorCounts.push(len);
+      this.cachedCharAncestorFirst.push(len > 0 ? anc.children[0] : null);
+      this.cachedCharAncestorLast.push(len > 0 ? anc.children[len - 1] : null);
+    }
+
+    // 1. Minimal top-level non-light world roots (excluding ground/water/direct character roots).
+    //    Hiding these isolates groundRT / waterBaseRT in O(top-level children) instead of traversing.
+    this.cachedWorldTopRoots.length = 0;
+    this.cachedWorldTopChildCounts.length = 0;
+    const topChildren = worldScene.children;
+    for (let i = 0; i < topChildren.length; i++) {
+      const child = topChildren[i];
+      if ((child as THREE.Light).isLight) continue;
+      if (child === groundObject || child === waterObject) continue;
+      if (this.charRootSet.has(child)) continue;
+      this.cachedWorldTopRoots.push(child);
+      this.cachedWorldTopChildCounts.push(child.children.length);
+    }
+
+    // 2. Minimal non-character world roots: stop descending as soon as a subtree contains no characters.
+    //    For e.g. worldModels.object3D (which contains NPCs), descends one level to collect non-NPC models.
+    this.cachedNonCharRoots.length = 0;
+    const stack = this.traverseStack;
+    stack.length = 0;
+    for (let i = 0; i < topChildren.length; i++) {
+      const child = topChildren[i];
+      if ((child as THREE.Light).isLight) continue;
+      if (child === groundObject || child === waterObject) continue;
+      if (this.charRootSet.has(child)) continue;
+      stack.push(child);
+    }
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (this.charAncestorSet.has(node)) {
+        const ch = node.children;
+        for (let i = 0; i < ch.length; i++) {
+          const c = ch[i];
+          if ((c as THREE.Light).isLight) continue;
+          if (c === groundObject || c === waterObject) continue;
+          if (this.charRootSet.has(c)) continue;
+          stack.push(c);
+        }
+      } else {
+        this.cachedNonCharRoots.push(node);
+      }
+    }
+
+    this.sceneCacheValid = true;
+  }
+
+  /**
+   * Collect all currently-visible world nodes flagged `userData.skipDepthPrepass === true`
+   * (e.g. Level 2's overhead sunset tree canopy) so they are excluded from `worldMaskRT`,
+   * black bloom, and depth prepasses even if added or toggled dynamically.
+   */
+  private collectActiveSkipDepthMeshes(): void {
+    this.activeSkipDepthMeshes.length = 0;
+    const stack = this.traverseStack;
+    stack.length = 0;
+    for (let i = 0; i < this.cachedNonCharRoots.length; i++) {
+      const root = this.cachedNonCharRoots[i];
+      if (root.visible) stack.push(root);
+    }
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (!node.visible) continue;
+      if (node.userData.skipDepthPrepass === true) {
+        this.activeSkipDepthMeshes.push(node);
+        continue;
+      }
+      const ch = node.children;
+      for (let i = 0; i < ch.length; i++) {
+        if (ch[i].visible) stack.push(ch[i]);
+      }
+    }
+  }
+
+  /** Hide currently-visible entries in `nodes`, recording them in `this.hiddenScratch` for restore. */
+  private hideList(nodes: THREE.Object3D[]): void {
+    this.hiddenScratch.length = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node.visible) {
+        node.visible = false;
+        this.hiddenScratch.push(node);
+      }
+    }
+  }
+
+  /** Restore all entries hidden by the last `hideList()` call. */
+  private restoreHidden(): void {
+    for (let i = 0; i < this.hiddenScratch.length; i++) {
+      this.hiddenScratch[i].visible = true;
+    }
+    this.hiddenScratch.length = 0;
+  }
+
+  /** Hide transparent meshes inside `roots` during opaque silhouette mask pass (iterative, zero allocs). */
+  private hideTransparentInRoots(roots: THREE.Object3D[]): void {
+    this.hiddenTransChar.length = 0;
+    const stack = this.traverseStack;
+    stack.length = 0;
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      if (r.visible) stack.push(r);
+    }
+    while (stack.length > 0) {
+      const obj = stack.pop()!;
+      if (!obj.visible) continue;
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh) {
         const mat = mesh.material;
-        const isTransparent = Array.isArray(mat)
-          ? mat.every((m) => m.transparent && m.opacity < 0.85)
-          : mat.transparent && mat.opacity < 0.85;
+        let isTransparent = false;
+        if (Array.isArray(mat)) {
+          isTransparent = mat.length > 0;
+          for (let m = 0; m < mat.length; m++) {
+            if (!(mat[m].transparent && mat[m].opacity < 0.85)) {
+              isTransparent = false;
+              break;
+            }
+          }
+        } else {
+          isTransparent = mat.transparent && mat.opacity < 0.85;
+        }
         if (isTransparent) {
           obj.visible = false;
-          hidden.push(obj);
+          this.hiddenTransChar.push(obj);
+          continue;
         }
-      });
+      }
+      const ch = obj.children;
+      for (let i = 0; i < ch.length; i++) {
+        if (ch[i].visible) stack.push(ch[i]);
+      }
     }
-    return hidden;
   }
 
   public render(params: AsciiPostRenderParams): void {
@@ -1061,6 +1331,26 @@ export class AsciiPostProcess {
       playerPos,
     } = params;
 
+    // Guarantee all offscreen RTs and uResolution uniforms match the exact WebGL drawing buffer
+    // dimensions (critical on DPR != 1 displays so half/quarter-res targets never offset or clip).
+    renderer.getDrawingBufferSize(this.drawSize);
+    if (
+      this.drawSize.x > 0 &&
+      this.drawSize.y > 0 &&
+      (this.compositeRT.width !== this.drawSize.x || this.compositeRT.height !== this.drawSize.y)
+    ) {
+      this.setSize(renderer);
+    } else if (this.drawSize.x > 0 && this.drawSize.y > 0) {
+      (this.blackSeedMaterial.uniforms.uResolution.value as THREE.Vector2).copy(this.drawSize);
+      (this.whiteBrightMaterial.uniforms.uResolution.value as THREE.Vector2).copy(this.drawSize);
+      (this.compositeMaterial.uniforms.uResolution.value as THREE.Vector2).copy(this.drawSize);
+      (this.finalMaterial.uniforms.uResolution.value as THREE.Vector2).copy(this.drawSize);
+    }
+
+    if (!this.isSceneCacheCurrent(worldScene, groundObject, waterObject, characterObjects)) {
+      this.rebuildSceneCache(worldScene, groundObject, waterObject, characterObjects);
+    }
+
     const prevTarget = renderer.getRenderTarget();
     renderer.getClearColor(this.clearColorScratch);
     const prevAlpha = renderer.getClearAlpha();
@@ -1069,7 +1359,10 @@ export class AsciiPostProcess {
 
     const prevGroundVisible = groundObject ? groundObject.visible : false;
     const prevWaterVisible = waterObject ? waterObject.visible : false;
-    const prevCharVisible = characterObjects.map((o) => o.visible);
+    this.prevCharVisible.length = characterObjects.length;
+    for (let i = 0; i < characterObjects.length; i++) {
+      this.prevCharVisible[i] = characterObjects[i].visible;
+    }
 
     worldCamera.updateMatrixWorld(true);
     this.updateGridLockOffsets(renderer, worldCamera, playerPos);
@@ -1083,7 +1376,7 @@ export class AsciiPostProcess {
     // ------------------------------------------------------------------
     if (groundObject) groundObject.visible = false;
     if (waterObject) waterObject.visible = false;
-    for (const o of characterObjects) o.visible = false;
+    for (let i = 0; i < characterObjects.length; i++) characterObjects[i].visible = false;
 
     renderer.shadowMap.needsUpdate = true;
     renderer.setRenderTarget(this.worldRT);
@@ -1095,8 +1388,10 @@ export class AsciiPostProcess {
     // ------------------------------------------------------------------
     // 2. WORLD SOLID MASK -> worldMaskRT (skipping see-through canopy)
     // ------------------------------------------------------------------
-    this.collectSkipDepthPrepass(worldScene);
-    for (const skip of this.skipDepthMeshes) skip.visible = false;
+    this.collectActiveSkipDepthMeshes();
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = false;
+    }
 
     worldScene.overrideMaterial = this.worldSolidMaskMaterial;
     renderer.setRenderTarget(this.worldMaskRT);
@@ -1105,7 +1400,9 @@ export class AsciiPostProcess {
     renderer.render(worldScene, worldCamera);
     worldScene.overrideMaterial = prevOverride;
 
-    for (const skip of this.skipDepthMeshes) skip.visible = true;
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = true;
+    }
 
     // ------------------------------------------------------------------
     // 3A. SMOOTH DARK FLOOR -> groundRT (receives exact texel-snapped PCF shadows!)
@@ -1115,10 +1412,9 @@ export class AsciiPostProcess {
     renderer.clear(true, true, true);
     if (groundObject && prevGroundVisible) {
       groundObject.visible = true;
-      const groundKeep = new Set<THREE.Object3D>([groundObject]);
-      const hiddenForGround = this.hideExcept(worldScene, groundKeep);
+      this.hideList(this.cachedWorldTopRoots);
       renderer.render(worldScene, worldCamera);
-      for (const h of hiddenForGround) h.visible = true;
+      this.restoreHidden();
       groundObject.visible = false;
     }
 
@@ -1130,10 +1426,9 @@ export class AsciiPostProcess {
     renderer.clear(true, true, true);
     if (waterObject && prevWaterVisible) {
       waterObject.visible = true;
-      const waterKeep = new Set<THREE.Object3D>([waterObject]);
-      const hiddenForWater = this.hideExcept(worldScene, waterKeep);
+      this.hideList(this.cachedWorldTopRoots);
       renderer.render(worldScene, worldCamera);
-      for (const h of hiddenForWater) h.visible = true;
+      this.restoreHidden();
       waterObject.visible = false;
     }
 
@@ -1141,59 +1436,71 @@ export class AsciiPostProcess {
     // 4. DEPTH-OCCLUDED 2x-FINE CHARACTERS -> charRT & charMaskRT
     //    Opaque world blockers write depth only (preserving skipDepthPrepass).
     // ------------------------------------------------------------------
-    const charSet = new Set<THREE.Object3D>(characterObjects);
-
     // 4a. Lit character RGB + alpha into charRT.
     renderer.setRenderTarget(this.charRT);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
 
-    for (const skip of this.skipDepthMeshes) skip.visible = false;
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = false;
+    }
     worldScene.overrideMaterial = this.depthOnlyMaterial;
     renderer.render(worldScene, worldCamera);
     worldScene.overrideMaterial = prevOverride;
-    for (const skip of this.skipDepthMeshes) skip.visible = true;
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = true;
+    }
 
     for (let i = 0; i < characterObjects.length; i++) {
-      characterObjects[i].visible = prevCharVisible[i];
+      characterObjects[i].visible = this.prevCharVisible[i];
     }
-    const hiddenForChar = this.hideExcept(worldScene, charSet);
+    this.hideList(this.cachedNonCharRoots);
     renderer.render(worldScene, worldCamera);
-    for (const h of hiddenForChar) h.visible = true;
+    this.restoreHidden();
 
     // 4b. Solid character silhouette mask into charMaskRT (Player G=1.0, Enemies/NPCs G=0.5).
-    for (const o of characterObjects) o.visible = false;
+    for (let i = 0; i < characterObjects.length; i++) characterObjects[i].visible = false;
     renderer.setRenderTarget(this.charMaskRT);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
 
-    for (const skip of this.skipDepthMeshes) skip.visible = false;
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = false;
+    }
     worldScene.overrideMaterial = this.depthOnlyMaterial;
     renderer.render(worldScene, worldCamera);
     worldScene.overrideMaterial = prevOverride;
-    for (const skip of this.skipDepthMeshes) skip.visible = true;
+    for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+      this.activeSkipDepthMeshes[i].visible = true;
+    }
 
     for (let i = 0; i < characterObjects.length; i++) {
-      characterObjects[i].visible = prevCharVisible[i];
+      characterObjects[i].visible = this.prevCharVisible[i];
     }
-    const hiddenForCharMask = this.hideExcept(worldScene, charSet);
-    const hiddenTransChar = this.hideTransparentInRoots(characterObjects);
+    this.hideList(this.cachedNonCharRoots);
+    this.hideTransparentInRoots(characterObjects);
 
     const playerRoot = playerObject ?? characterObjects[0] ?? null;
-    const npcRoots: THREE.Object3D[] = [];
-    for (const obj of characterObjects) {
-      if (obj !== playerRoot) npcRoots.push(obj);
+    this.npcRoots.length = 0;
+    for (let i = 0; i < characterObjects.length; i++) {
+      const obj = characterObjects[i];
+      if (obj !== playerRoot) this.npcRoots.push(obj);
     }
 
     // Draw player mask (R=1.0, G=1.0) first, then depth-tested enemies/NPCs (R=1.0, G=0.5).
     if (playerRoot && playerRoot.visible) {
-      const npcVis = npcRoots.map((o) => o.visible);
-      for (const o of npcRoots) o.visible = false;
+      this.npcVis.length = this.npcRoots.length;
+      for (let i = 0; i < this.npcRoots.length; i++) {
+        this.npcVis[i] = this.npcRoots[i].visible;
+        this.npcRoots[i].visible = false;
+      }
       worldScene.overrideMaterial = this.playerCharMaskMaterial;
       renderer.render(worldScene, worldCamera);
-      for (let i = 0; i < npcRoots.length; i++) npcRoots[i].visible = npcVis[i];
+      for (let i = 0; i < this.npcRoots.length; i++) {
+        this.npcRoots[i].visible = this.npcVis[i];
+      }
     }
-    if (npcRoots.length > 0) {
+    if (this.npcRoots.length > 0) {
       const pVis = playerRoot ? playerRoot.visible : false;
       if (playerRoot) playerRoot.visible = false;
       worldScene.overrideMaterial = this.npcCharMaskMaterial;
@@ -1202,8 +1509,11 @@ export class AsciiPostProcess {
     }
 
     worldScene.overrideMaterial = prevOverride;
-    for (const h of hiddenTransChar) h.visible = true;
-    for (const h of hiddenForCharMask) h.visible = true;
+    for (let i = 0; i < this.hiddenTransChar.length; i++) {
+      this.hiddenTransChar[i].visible = true;
+    }
+    this.hiddenTransChar.length = 0;
+    this.restoreHidden();
 
     // ------------------------------------------------------------------
     // 5. QUARTER-RES GAUSSIAN BLACK BLOOM DARK HALO (blackBloomA/B)
@@ -1233,29 +1543,37 @@ export class AsciiPostProcess {
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
     if (grassScene) {
-      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = false;
+      }
       worldScene.overrideMaterial = this.depthOnlyMaterial;
       renderer.render(worldScene, worldCamera);
       worldScene.overrideMaterial = prevOverride;
-      for (const skip of this.skipDepthMeshes) skip.visible = true;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = true;
+      }
       renderer.render(grassScene, worldCamera);
     }
 
     // ------------------------------------------------------------------
-    // 7. MICRO-ASCII DRIFTING FOG -> atmoRT (depth-tested against world solids)
+    // 7. HALF-RES SMOOTH DRIFTING FOG -> atmoRT (depth-tested against world solids)
     // ------------------------------------------------------------------
     renderer.setRenderTarget(this.atmoRT);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
     if (atmoScene) {
-      for (const o of characterObjects) o.visible = false;
-      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      for (let i = 0; i < characterObjects.length; i++) characterObjects[i].visible = false;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = false;
+      }
       worldScene.overrideMaterial = this.depthOnlyMaterial;
       renderer.render(worldScene, worldCamera);
       worldScene.overrideMaterial = prevOverride;
-      for (const skip of this.skipDepthMeshes) skip.visible = true;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = true;
+      }
       for (let i = 0; i < characterObjects.length; i++) {
-        characterObjects[i].visible = prevCharVisible[i];
+        characterObjects[i].visible = this.prevCharVisible[i];
       }
       renderer.render(atmoScene, worldCamera);
     }
@@ -1272,22 +1590,26 @@ export class AsciiPostProcess {
     //     depth-tested against opaque world blockers (skipping see-through canopy).
     if (weatherScene || overlayScene) {
       renderer.clearDepth();
-      for (const skip of this.skipDepthMeshes) skip.visible = false;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = false;
+      }
       worldScene.overrideMaterial = this.depthOnlyMaterial;
       renderer.render(worldScene, worldCamera);
       worldScene.overrideMaterial = prevOverride;
-      for (const skip of this.skipDepthMeshes) skip.visible = true;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = true;
+      }
 
       if (weatherScene) renderer.render(weatherScene, worldCamera);
       if (overlayScene) renderer.render(overlayScene, worldCamera);
     }
 
     // Restore scene visibility & state cleanly before bloom passes.
-    this.skipDepthMeshes.length = 0;
+    this.activeSkipDepthMeshes.length = 0;
     if (groundObject) groundObject.visible = prevGroundVisible;
     if (waterObject) waterObject.visible = prevWaterVisible;
     for (let i = 0; i < characterObjects.length; i++) {
-      characterObjects[i].visible = prevCharVisible[i];
+      characterObjects[i].visible = this.prevCharVisible[i];
     }
     worldScene.overrideMaterial = prevOverride;
     worldScene.background = prevBackground;
