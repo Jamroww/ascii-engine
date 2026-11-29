@@ -107,6 +107,8 @@ export class Engine {
   public readonly scene: THREE.Scene;
   /** Depth-tested typographic grass, composited in the V2.2 pass. */
   public readonly grassScene = new THREE.Scene();
+  /** Depth-tested Level 1 typographic \ | / spire canopy cards (empty on Level 2). */
+  public readonly canopyScene = new THREE.Scene();
   /** Ground-hugging FBM fog rendered into atmoRT (Row 4 micro-ASCII). */
   public readonly atmoScene = new THREE.Scene();
   /** Rain / fireflies / blight spores / sunset petals, rendered above the composite. */
@@ -195,6 +197,7 @@ export class Engine {
   // Camera follow focus + optional lean/sway on A/D strafing, persisted and
   // user-toggleable from the Settings tab.
   private readonly camFocus = new THREE.Vector2(0, 0);
+  private camFocusY = 0;
   private readonly prevPlayerPos = new THREE.Vector2(0, 0);
   private cameraLeanEnabled = this.loadCameraLeanEnabled();
   private leanAmount = 0;
@@ -415,6 +418,7 @@ export class Engine {
       characterObjects: this.characterObjectsScratch,
       playerObject: this.player3D.group,
       grassScene: this.grassScene,
+      canopyScene: this.canopyScene,
       atmoScene: this.atmoScene,
       weatherScene: this.weatherScene,
       overlayScene: this.overlayScene,
@@ -462,9 +466,12 @@ export class Engine {
     window.addEventListener('resize', this.onResize);
   }
 
-  public addLayer(layer: IRenderLayer): void {
+  public addLayer(layer: IRenderLayer & { canopyObject3D?: THREE.Object3D }): void {
     this.layers.push(layer);
     this.scene.add(layer.object3D);
+    if (layer.canopyObject3D) {
+      this.canopyScene.add(layer.canopyObject3D);
+    }
     this.postProcess.invalidateSceneCache();
   }
 
@@ -492,7 +499,9 @@ export class Engine {
     }
   }
 
-  public removeLayer(layer: GrassShadowReceiver & { fogObject3D?: THREE.Object3D }): void {
+  public removeLayer(
+    layer: GrassShadowReceiver & { fogObject3D?: THREE.Object3D; canopyObject3D?: THREE.Object3D },
+  ): void {
     const i = this.layers.indexOf(layer);
     if (i >= 0) this.layers.splice(i, 1);
     const gi = this.grassShadowReceivers.indexOf(layer);
@@ -500,6 +509,9 @@ export class Engine {
     this.scene.remove(layer.object3D);
     this.grassScene.remove(layer.object3D);
     this.weatherScene.remove(layer.object3D);
+    if (layer.canopyObject3D) {
+      this.canopyScene.remove(layer.canopyObject3D);
+    }
     if (layer.fogObject3D) {
       this.atmoScene.remove(layer.fogObject3D);
     }
@@ -511,6 +523,12 @@ export class Engine {
 
   public setTerrain(terrain: TerrainGrid): void {
     this.terrain = terrain;
+    this.enemyLayer.setTerrain(terrain);
+  }
+
+  private getPlayerGroundY(x = this.playerPos.x, y = this.playerPos.y): number {
+    if (!this.terrain) return 0;
+    return Math.max(-0.48, this.terrain.getHeightAt(x, y));
   }
 
   public setLevelManager(levelManager: LevelManager): void {
@@ -644,15 +662,18 @@ export class Engine {
   }
 
   public setPlayerPosition(x: number, y: number): void {
+    const gy = this.getPlayerGroundY(x, y);
     this.playerPos.set(x, y);
     this.camFocus.set(x, y);
+    this.camFocusY = gy;
     this.prevPlayerPos.set(x, y);
-    this.camera.position.set(x, CAMERA_HEIGHT, -y + CAMERA_BACK);
-    this.camera.lookAt(x, LOOK_HEIGHT, -y);
+    this.player3D.group.position.set(x, gy, -y);
+    this.camera.position.set(x, CAMERA_HEIGHT + gy, -y + CAMERA_BACK);
+    this.camera.lookAt(x, LOOK_HEIGHT + gy, -y);
     this.camera.updateMatrixWorld(true);
     this.updateKeyLightShadowCamera();
-    this.lanternLight.position.set(x, 0.9, -y);
-    syncV2SurfacePlayer(this.playerPos, this.camera);
+    this.lanternLight.position.set(x, gy + 0.9, -y);
+    syncV2SurfacePlayer(this.playerPos, this.camera, gy);
   }
 
   public setSpawnPoint(x: number, y: number): void {
@@ -864,10 +885,11 @@ export class Engine {
     return { x: pt.x, y: pt.y };
   }
 
-  /** Raycast a normalised-device point through the tilted camera onto Y = 0 (reuses scratch). */
+  /** Raycast a normalised-device point through the tilted camera onto the active ground elevation plane (reuses scratch). */
   private ndcToWorld(ndcX: number, ndcY: number): { x: number; y: number } {
     this.ndcVec.set(ndcX, ndcY);
     this.raycaster.setFromCamera(this.ndcVec, this.camera);
+    this.groundPlane.constant = this.editorMode ? 0 : -this.camFocusY;
     if (this.raycaster.ray.intersectPlane(this.groundPlane, this.hitVec)) {
       this.worldPickScratch.x = this.hitVec.x;
       this.worldPickScratch.y = -this.hitVec.z;
@@ -903,7 +925,7 @@ export class Engine {
       // Guarantee camera world matrices are up-to-date after follow/damping/zoom
       // before surface uniforms, reflections, grid-lock offsets, or scene RTs run.
       this.camera.updateMatrixWorld(true);
-      syncV2SurfacePlayer(this.playerPos, this.camera);
+      syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY());
 
       this.player3D.renderPortrait(this.renderer, elapsed);
       for (let i = 0; i < this.layers.length; i++) {
@@ -1024,9 +1046,8 @@ export class Engine {
     this.renderer.getClearColor(this.reflPrevColor);
     const prevAlpha = this.renderer.getClearAlpha();
 
-    // Mirror each reflectable across y = -0.05: the base lands at y = -0.10 and
-    // the body extends downward by its exact height, keeping the reflection
-    // bounded to the character, buildings and trees.
+    // Mirror each reflectable across the active water plane (y = 0.0 on Level 1).
+    const waterY = this.waterObject.position.y;
     const scaleY = this.reflScaleY;
     const posY = this.reflPosY;
     scaleY.length = reflectables.length;
@@ -1036,7 +1057,7 @@ export class Engine {
       scaleY[i] = reflectable.scale.y;
       posY[i] = reflectable.position.y;
       reflectable.scale.y = -1;
-      reflectable.position.y = -0.10;
+      reflectable.position.y = waterY * 2 - posY[i];
     }
 
     this.renderer.shadowMap.enabled = false;
@@ -1325,6 +1346,7 @@ export class Engine {
     this.aimX = aimX;
     this.aimY = aimY;
 
+    const playerGroundY = this.getPlayerGroundY();
     this.player3D.update(
       dt,
       state.moveX,
@@ -1337,6 +1359,7 @@ export class Engine {
       this.playerPos.y,
       this.stats.isDashing,
       this.weapon.isSwinging,
+      playerGroundY,
     );
     this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
     this.player3D.setParrying(this.parryActiveTimer > 0);
@@ -1437,7 +1460,19 @@ export class Engine {
       this.camFocus.y += dyF * followDamp;
     }
 
-    this.camera.position.set(this.camFocus.x, CAMERA_HEIGHT, -this.camFocus.y + CAMERA_BACK);
+    const playerGroundY = this.getPlayerGroundY();
+    const dyElev = playerGroundY - this.camFocusY;
+    if (Math.abs(dyElev) < 0.0008) {
+      this.camFocusY = playerGroundY;
+    } else {
+      this.camFocusY += dyElev * followDamp;
+    }
+
+    this.camera.position.set(
+      this.camFocus.x,
+      CAMERA_HEIGHT + this.camFocusY,
+      -this.camFocus.y + CAMERA_BACK,
+    );
 
     if (this.cameraLeanEnabled) {
       const leanDamp = 1 - Math.exp(-10 * dt);
@@ -1457,7 +1492,7 @@ export class Engine {
     // Subtle directional punch from a successful parry.
     this.camera.position.x += this.punchX;
     this.camera.position.z += this.punchZ;
-    this.camera.lookAt(this.camFocus.x, LOOK_HEIGHT, -this.camFocus.y);
+    this.camera.lookAt(this.camFocus.x, LOOK_HEIGHT + this.camFocusY, -this.camFocus.y);
     if (this.cameraLeanEnabled) {
       // Subtle banking roll into the strafe direction.
       this.camera.rotateZ(this.leanAmount * -0.05);
@@ -1465,7 +1500,7 @@ export class Engine {
     this.camera.updateMatrixWorld(true);
 
     this.updateKeyLightShadowCamera();
-    this.lanternLight.position.set(this.playerPos.x, 0.9, -this.playerPos.y);
+    this.lanternLight.position.set(this.playerPos.x, playerGroundY + 0.9, -this.playerPos.y);
   }
 
   /**

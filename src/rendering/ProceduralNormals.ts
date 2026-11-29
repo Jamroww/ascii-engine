@@ -297,11 +297,15 @@ export function syncV2SurfaceLighting(
 const playerViewScratch = new THREE.Vector3();
 
 /** Update the decoupled player aura world + view-space positions each frame. */
-export function syncV2SurfacePlayer(playerPos: THREE.Vector2, camera: THREE.Camera): void {
+export function syncV2SurfacePlayer(
+  playerPos: THREE.Vector2,
+  camera: THREE.Camera,
+  playerY = 0,
+): void {
   const wx = playerPos.x;
   const wz = -playerPos.y;
-  V2_SURFACE_UNIFORMS.uPlayerPos.value.set(wx, 0, wz);
-  playerViewScratch.set(wx, 1.0, wz).applyMatrix4(camera.matrixWorldInverse);
+  V2_SURFACE_UNIFORMS.uPlayerPos.value.set(wx, playerY, wz);
+  playerViewScratch.set(wx, playerY + 1.0, wz).applyMatrix4(camera.matrixWorldInverse);
   V2_SURFACE_UNIFORMS.uPlayerViewPos.value.copy(playerViewScratch);
 }
 
@@ -359,7 +363,11 @@ export function applyV2SurfacePatch(
     shader.vertexShader = shader.vertexShader.replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
-      vV22WorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      vec4 v22InstPos = vec4(transformed, 1.0);
+      #ifdef USE_INSTANCING
+        v22InstPos = instanceMatrix * v22InstPos;
+      #endif
+      vV22WorldPos = (modelMatrix * v22InstPos).xyz;`,
     );
 
     shader.fragmentShader = shader.fragmentShader.replace(

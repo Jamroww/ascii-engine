@@ -257,8 +257,9 @@ export class Player3D {
     worldY: number,
     dashing: boolean,
     swinging: boolean,
+    groundY = 0,
   ): void {
-    this.group.position.set(worldX, 0, -worldY);
+    this.group.position.set(worldX, groundY, -worldY);
     this.elapsed += dt;
 
     const speed = Math.hypot(moveX, moveY);
@@ -282,7 +283,8 @@ export class Player3D {
     while (offset < -Math.PI) offset += Math.PI * 2;
     this.legsYaw += (offset - this.legsYaw) * Math.min(1, dt * 10);
 
-    const sink = wading ? -0.24 : 0;
+    // Avoid double-sinking when riverbed elevation already dips below water level (y = 0).
+    const sink = wading ? Math.min(0, -0.24 - Math.min(0, groundY)) : 0;
 
     // Smoothly blend locomotion intensity (0 idle -> 1 full stride) so pressing
     // or releasing WASD never snaps the limbs, and blend the stride bounce in

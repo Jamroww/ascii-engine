@@ -45,6 +45,10 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
 
   uniform sampler2D uTerrainMap;
+  uniform sampler2D uHeightMap;
+  uniform float uHeightMin;
+  uniform float uHeightMax;
+  uniform float uHasElevation;
   uniform float uWorldSize;
   uniform float uSdfRange;
   uniform float uTime;
@@ -303,8 +307,18 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
 
     // R = river signed distance field (128 == shoreline, negative == inside water).
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
-    vec2 shoreGrad = vec2(dFdx(edgeDist), dFdy(edgeDist));
-    if (edgeDist > 0.04) discard;
+    float bedHeight = uHasElevation > 0.5
+      ? mix(uHeightMin, uHeightMax, texture2D(uHeightMap, uv).r)
+      : min(0.0, edgeDist * 0.45);
+    float waterDepth = max(0.0, -bedHeight);
+    vec2 shoreGrad = uHasElevation > 0.5
+      ? vec2(dFdx(bedHeight), dFdy(bedHeight))
+      : vec2(dFdx(edgeDist), dFdy(edgeDist));
+    if (uHasElevation > 0.5) {
+      if (bedHeight > 0.02 && edgeDist > 0.04) discard;
+    } else {
+      if (edgeDist > 0.04) discard;
+    }
 
     float blight = t.g;
 
@@ -328,7 +342,12 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       eddyWeight
     );
 
-    float depthMask = smoothstep(0.0, -2.2, edgeDist);
+    float depthMask = uHasElevation > 0.5
+      ? smoothstep(0.0, 1.35, waterDepth)
+      : smoothstep(0.0, -2.2, edgeDist);
+    float shallowBand = uHasElevation > 0.5
+      ? (1.0 - smoothstep(0.0, 0.35, waterDepth))
+      : (smoothstep(-0.46, -0.14, edgeDist) * (1.0 - smoothstep(-0.12, -0.02, edgeDist)));
 
     // Near-black midnight ink water base (#03060a in sRGB) so bright curving wakes pop sharply.
     vec3 lin = pow(max(uWaterColor, vec3(0.0)), vec3(2.2));
@@ -346,7 +365,9 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
     col += inkTint * smoothstep(0.54, 0.86, calmTone) * (0.32 + 0.68 * depthMask);
 
     // Recessed bank overhang shadow beneath dark grassy lip.
-    float bankShadow = smoothstep(-0.85, -0.02, edgeDist);
+    float bankShadow = uHasElevation > 0.5
+      ? (1.0 - smoothstep(0.02, 0.36, waterDepth)) * 0.72
+      : smoothstep(-0.85, -0.02, edgeDist);
     col = mix(col, vec3(0.0006, 0.0014, 0.0030), bankShadow * 0.88);
 
     // Warm bank / lantern reflections (calm unless disturbed by dynamic wakes).
@@ -397,8 +418,10 @@ const WATER_FRAGMENT_SHADER = /* glsl */ `
       // Coarse Directional ASCII River: mostly near-black calm pockets with sparse subtle glints
       // and bright curving directional ASCII wakes (~, -, /, \, (, ), ,, _) around rocks & characters.
       float sparseCalm = smoothstep(0.60, 0.88, calmTone) * (1.0 - bankShadow * 0.85) * 0.075;
-      float shoreBand = smoothstep(-0.46, -0.14, edgeDist) * (1.0 - smoothstep(-0.12, -0.02, edgeDist));
-      float shoreEdge = shoreBand * (0.65 + 0.35 * staticPool) * 0.36;
+      float shoreBand = uHasElevation > 0.5
+        ? shallowBand * (0.45 + 0.55 * sin(streamCoord.y * 2.2 - uTime * (0.55 + uFlowSpeed * 1.4)))
+        : shallowBand;
+      float shoreEdge = max(0.0, shoreBand) * (0.65 + 0.35 * staticPool) * (uHasElevation > 0.5 ? 0.44 : 0.36);
 
       float dynamicDisturbance = (rockFoam * 1.02 + dynWake * 1.48) * max(0.50, uWakeStrength * 2.1);
       float brightFoamEnergy = shoreEdge + dynamicDisturbance;
@@ -537,6 +560,10 @@ export class WaterLayer implements IRenderLayer {
       fragmentShader: WATER_FRAGMENT_SHADER,
       uniforms: {
         uTerrainMap: { value: terrain.texture },
+        uHeightMap: { value: terrain.heightTex },
+        uHeightMin: { value: terrain.heightMin },
+        uHeightMax: { value: terrain.heightMax },
+        uHasElevation: { value: terrain.hasElevation ? 1.0 : 0.0 },
         uWorldSize: { value: terrain.worldSize },
         uSdfRange: { value: SDF_RANGE },
         uTime: { value: 0 },
@@ -561,7 +588,7 @@ export class WaterLayer implements IRenderLayer {
     const geometry = new THREE.PlaneGeometry(areaSize ?? terrain.worldSize, areaSize ?? terrain.worldSize);
     this.object3D = new THREE.Mesh(geometry, this.material);
     this.object3D.rotation.x = -Math.PI / 2;
-    this.object3D.position.y = -0.05;
+    this.object3D.position.y = terrain.hasElevation ? 0.0 : -0.05;
     this.object3D.receiveShadow = true;
   }
 

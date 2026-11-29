@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+  DEFAULT_LEVEL1_GEN_CONFIG,
+  generateLevel1World,
+  type GeneratedLevel1World,
+} from '../world/ProceduralWorldGen';
 
 /**
  * Single source of truth for the world's terrain fields (river, blight,
@@ -102,104 +107,7 @@ function pathMaskByte(x: number, y: number): number {
   return PATH_WILD;
 }
 
-// --- Act 1: Harbor-to-Castle layout (128x128) -------------------------------
-
-const HARBOR = { cx: -4, cy: -40, radius: 34 } as const;
-
-/** Pier landing: a narrow walkable strip jutting south from the village shore. */
-const PIER = { cx: 2, halfW: 2.2, yTop: -6, yBottom: -22 } as const;
-
-function harborSDF(x: number, y: number): number {
-  return Math.hypot(x - HARBOR.cx, y - HARBOR.cy) - HARBOR.radius;
-}
-
-/** Winding north-east river: source top-right, S-curves into the bay's east edge. */
-function act1RiverCenterX(y: number): number {
-  const t = clamp((y + 22) / 86, 0, 1);
-  const base = 13 + 21 * t;
-  const wiggle = (Math.sin(y * 0.1) * 5.0 + Math.cos(y * 0.05) * 2.5) * smoothstep(0, 1, t);
-  return base + wiggle;
-}
-
-function act1RiverHalfWidth(y: number): number {
-  return 2.5 + Math.sin(y * 0.18) * 0.35;
-}
-
-function act1RiverSDF(x: number, y: number): number {
-  return Math.abs(x - act1RiverCenterX(y)) - act1RiverHalfWidth(y);
-}
-
-function pierLandSDF(x: number, y: number): number {
-  const dx = Math.max(Math.abs(x - PIER.cx) - PIER.halfW, 0);
-  const dy = Math.max(Math.max(PIER.yBottom - y, y - PIER.yTop), 0);
-  return Math.hypot(dx, dy);
-}
-
-/** Union of harbor bay + river; the pier strip is carved out into dry land. */
-function act1WaterSDF(x: number, y: number): number {
-  const water = Math.min(harborSDF(x, y), act1RiverSDF(x, y));
-  if (pierLandSDF(x, y) < 1.0) return Math.max(water, 1.0 - pierLandSDF(x, y) + 0.2);
-  return water;
-}
-
-/** Strong toxic Blight along the upper river and bridge approach (y > +16). */
-function act1BlightByte(x: number, y: number): number {
-  const upstream = smoothstep(16, 36, y);
-  const nearRiver = 1.0 - smoothstep(2.0, 8.0, Math.abs(act1RiverSDF(x, y)));
-  const v = upstream * (0.72 + 0.28 * nearRiver) * (0.9 + 0.1 * Math.sin(x * 0.4 - y * 0.3));
-  return Math.round(clamp(v, 0, 1) * 255);
-}
-
-// Footpath waypoints: pier -> NW alley -> survivor clearing -> NE river -> bridge -> castle.
-const ACT1_PATH: ReadonlyArray<readonly [number, number]> = [
-  [2, -20],
-  [-2, -8],
-  [-12, -4],
-  [-22, 2],
-  [-28, 10],
-  [-20, 22],
-  [0, 30],
-  [14, 36],
-  [20, 44],
-  [26, 48],
-];
-
-function pointSegmentDist(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-): number {
-  const abx = bx - ax;
-  const aby = by - ay;
-  const apx = px - ax;
-  const apy = py - ay;
-  const lenSq = abx * abx + aby * aby;
-  const t = lenSq > 0 ? clamp((apx * abx + apy * aby) / lenSq, 0, 1) : 0;
-  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
-}
-
-function act1PathDist(x: number, y: number): number {
-  let best = Infinity;
-  for (let i = 1; i < ACT1_PATH.length; i++) {
-    const [ax, ay] = ACT1_PATH[i - 1];
-    const [bx, by] = ACT1_PATH[i];
-    best = Math.min(best, pointSegmentDist(x, y, ax, ay, bx, by));
-  }
-  return best;
-}
-
-function act1PathMaskByte(x: number, y: number): number {
-  const d = act1PathDist(x, y);
-  if (d < 1.5) return PATH_DIRT;
-  if (d < 3.5) return PATH_CLEARED;
-  // Open survivor clearing (north-west) + castle courtyard (north-east).
-  if (Math.hypot(x + 28, y - 10) < 9) return PATH_CLEARED;
-  if (Math.hypot(x - 26, y - 48) < 8) return PATH_CLEARED;
-  return PATH_WILD;
-}
+// Legacy Act 1 topology was moved into `src/world/ProceduralWorldGen.ts` (Pass 1).
 
 export class TerrainGrid {
   public readonly resolution: number;
@@ -207,10 +115,21 @@ export class TerrainGrid {
   public readonly data: Uint8Array;
   public readonly texture: THREE.DataTexture;
 
+  /** Continuous world elevation in units (0.0 everywhere on Level 2). */
+  public readonly heightMap: Float32Array;
+  /** Normalized RGBA elevation texture (`R` = normalized height, LinearFilter). */
+  public readonly heightTex: THREE.DataTexture;
+  private readonly heightTexData: Uint8Array;
+  public heightMin = 0;
+  public heightMax = 1;
+  public hasElevation = false;
+
   constructor(resolution = 512, worldSize = 128) {
     this.resolution = resolution;
     this.worldSize = worldSize;
     this.data = new Uint8Array(resolution * resolution * 4);
+    this.heightMap = new Float32Array(resolution * resolution);
+    this.heightTexData = new Uint8Array(resolution * resolution * 4);
 
     this.texture = new THREE.DataTexture(
       this.data,
@@ -226,6 +145,138 @@ export class TerrainGrid {
     this.texture.wrapT = THREE.ClampToEdgeWrapping;
     this.texture.colorSpace = THREE.NoColorSpace;
     this.texture.needsUpdate = true;
+
+    // Flat default: heightMin = 0, heightMax = 1, R = 0 => exact 0.0 in shaders.
+    for (let i = 0; i < resolution * resolution; i++) {
+      const idx = i * 4;
+      this.heightTexData[idx + 0] = 0;
+      this.heightTexData[idx + 1] = 128;
+      this.heightTexData[idx + 2] = 128;
+      this.heightTexData[idx + 3] = 255;
+    }
+
+    this.heightTex = new THREE.DataTexture(
+      this.heightTexData,
+      resolution,
+      resolution,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType,
+    );
+    this.heightTex.magFilter = THREE.LinearFilter;
+    this.heightTex.minFilter = THREE.LinearFilter;
+    this.heightTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.heightTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.heightTex.colorSpace = THREE.NoColorSpace;
+    this.heightTex.needsUpdate = true;
+  }
+
+  /** Replace `heightMap` and rebuild the normalized `LinearFilter` `heightTex`. */
+  public setHeightMap(heights: Float32Array): void {
+    const count = this.resolution * this.resolution;
+    if (heights.length !== count) {
+      throw new Error(`TerrainGrid.setHeightMap length mismatch: expected ${count}, got ${heights.length}`);
+    }
+    this.heightMap.set(heights);
+    this.rebuildHeightTexture();
+  }
+
+  private rebuildHeightTexture(): void {
+    const { resolution, heightMap, heightTexData } = this;
+    const count = resolution * resolution;
+
+    let minH = Infinity;
+    let maxH = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const h = heightMap[i];
+      if (h < minH) minH = h;
+      if (h > maxH) maxH = h;
+    }
+
+    if (!Number.isFinite(minH) || !Number.isFinite(maxH) || (Math.abs(minH) < 1e-5 && Math.abs(maxH) < 1e-5)) {
+      this.hasElevation = false;
+      this.heightMin = 0;
+      this.heightMax = 1;
+      for (let i = 0; i < count; i++) {
+        const idx = i * 4;
+        heightTexData[idx + 0] = 0;
+        heightTexData[idx + 1] = 128;
+        heightTexData[idx + 2] = 128;
+        heightTexData[idx + 3] = 255;
+      }
+      this.heightTex.needsUpdate = true;
+      return;
+    }
+
+    this.hasElevation = true;
+    // Align 0.0 (waterline) to an exact byte boundary when the height range spans 0.0
+    // so shoreline depth tests in shaders have zero quantization error at y = 0.0.
+    let lo = minH;
+    let hi = Math.max(maxH, lo + 0.1);
+    if (lo < 0 && hi > 0) {
+      const rawZero = Math.round((-lo / (hi - lo)) * 255);
+      const zeroByte = clamp(rawZero, 1, 254);
+      const requiredHi = (-lo * (255 - zeroByte)) / zeroByte;
+      if (requiredHi >= hi) {
+        hi = requiredHi;
+      } else {
+        lo = (-hi * zeroByte) / (255 - zeroByte);
+      }
+    }
+
+    this.heightMin = lo;
+    this.heightMax = hi;
+    const invSpan = 1 / (hi - lo);
+
+    for (let i = 0; i < count; i++) {
+      const norm = clamp((heightMap[i] - lo) * invSpan, 0, 1);
+      const idx = i * 4;
+      heightTexData[idx + 0] = Math.round(norm * 255);
+      heightTexData[idx + 1] = 128;
+      heightTexData[idx + 2] = 128;
+      heightTexData[idx + 3] = 255;
+    }
+    this.heightTex.needsUpdate = true;
+  }
+
+  /**
+   * Fast bilinear terrain elevation lookup at horizontal coordinates `(x, z)`
+   * (where `x` = world X and `z` = gameplay North-South Y = `-worldZ`, matching
+   * `getRiverSDF` and `getPathMask`). Returns `0` immediately on flat terrains.
+   */
+  public getHeightAt(x: number, z: number): number {
+    if (!this.hasElevation) return 0;
+    const { resolution, worldSize, heightMap } = this;
+    const half = worldSize * 0.5;
+
+    let gx = ((x + half) / worldSize) * resolution - 0.5;
+    let gy = ((z + half) / worldSize) * resolution - 0.5;
+    gx = clamp(gx, 0, resolution - 1);
+    gy = clamp(gy, 0, resolution - 1);
+
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    const tx = gx - x0;
+    const ty = gy - y0;
+    const x1 = Math.min(x0 + 1, resolution - 1);
+    const y1 = Math.min(y0 + 1, resolution - 1);
+
+    const r0 = y0 * resolution;
+    const r1 = y1 * resolution;
+    const top = heightMap[r0 + x0] + (heightMap[r0 + x1] - heightMap[r0 + x0]) * tx;
+    const bot = heightMap[r1 + x0] + (heightMap[r1 + x1] - heightMap[r1 + x0]) * tx;
+    return top + (bot - top) * ty;
+  }
+
+  /**
+   * Central-difference terrain slope magnitude `|grad(h)|` (`tan(slopeAngle)`)
+   * at horizontal coordinates `(x, z)`. Returns `0` on flat terrains.
+   */
+  public getSlopeAt(x: number, z: number): number {
+    if (!this.hasElevation) return 0;
+    const eps = this.worldSize / this.resolution;
+    const dhdx = (this.getHeightAt(x + eps, z) - this.getHeightAt(x - eps, z)) / (2 * eps);
+    const dhdz = (this.getHeightAt(x, z + eps) - this.getHeightAt(x, z - eps)) / (2 * eps);
+    return Math.hypot(dhdx, dhdz);
   }
 
   private index(x: number, y: number, channel: TerrainChannel): number {
@@ -356,10 +407,16 @@ export class TerrainGrid {
       case 'water':
         // R below 128 == inside the river channel.
         this.paintCircle(wx, wy, radius, 0, 40 / 255, softness);
+        if (this.hasElevation) {
+          this.sculptHeightCircle(wx, wy, radius, -0.75, softness, 'lower');
+        }
         break;
       case 'land':
         // R at 255 == dry land (far outside the river SDF).
         this.paintCircle(wx, wy, radius, 0, 1, softness);
+        if (this.hasElevation) {
+          this.sculptHeightCircle(wx, wy, radius, 0.45, softness, 'raise');
+        }
         break;
       case 'blight_add':
         this.paintCircle(wx, wy, radius, 1, 1, softness);
@@ -469,28 +526,100 @@ export class TerrainGrid {
     return grid;
   }
 
-  /**
-   * Bake the Act 1 harbor-to-castle topology: a south-center semicircular harbor
-   * bay, a winding north-east river, the blighted upstream approach, and the
-   * footpath threading pier -> alley -> clearing -> bridge -> castle.
-   */
-  public static bakeAct1Harbor(resolution = 512, worldSize = 128): TerrainGrid {
-    const grid = new TerrainGrid(resolution, worldSize);
-    const half = worldSize / 2;
+  /** Smoothly sculpt elevation inside a circle when F2 water/land brushes paint an elevated terrain. */
+  private sculptHeightCircle(
+    x: number,
+    y: number,
+    radius: number,
+    targetH: number,
+    softness: number,
+    mode: 'lower' | 'raise',
+  ): void {
+    const { resolution, worldSize, heightMap, heightTexData, heightMin, heightMax } = this;
+    const half = worldSize * 0.5;
+    const worldToGrid = (w: number): number => ((w + half) / worldSize) * resolution;
+    const minX = Math.max(0, Math.floor(worldToGrid(x - radius - softness)));
+    const maxX = Math.min(resolution - 1, Math.ceil(worldToGrid(x + radius + softness)));
+    const minY = Math.max(0, Math.floor(worldToGrid(y - radius - softness)));
+    const maxY = Math.min(resolution - 1, Math.ceil(worldToGrid(y + radius + softness)));
+    const invSpan = 1 / Math.max(0.001, heightMax - heightMin);
 
-    for (let iy = 0; iy < resolution; iy++) {
+    for (let iy = minY; iy <= maxY; iy++) {
       const wy = ((iy + 0.5) / resolution) * worldSize - half;
-      for (let ix = 0; ix < resolution; ix++) {
+      const row = iy * resolution;
+      for (let ix = minX; ix <= maxX; ix++) {
         const wx = ((ix + 0.5) / resolution) * worldSize - half;
+        const d = Math.hypot(wx - x, wy - y);
+        const edge =
+          softness > 0
+            ? smoothstep(radius + softness, radius - softness, d)
+            : d <= radius
+              ? 1
+              : 0;
+        if (edge <= 0) continue;
 
-        grid.data[grid.index(ix, iy, 0)] = TerrainGrid.encodeSdf(act1WaterSDF(wx, wy));
-        grid.data[grid.index(ix, iy, 1)] = act1BlightByte(wx, wy);
-        grid.data[grid.index(ix, iy, 2)] = act1PathMaskByte(wx, wy);
-        grid.data[grid.index(ix, iy, 3)] = GRASS_OVERRIDE_NEUTRAL;
+        const idx = row + ix;
+        const cur = heightMap[idx];
+        const nextH = cur + (targetH - cur) * edge;
+        const sculpted = mode === 'lower' ? Math.min(cur, nextH) : Math.max(cur, nextH);
+        heightMap[idx] = clamp(sculpted, heightMin, heightMax);
+        heightTexData[idx * 4 + 0] = Math.round(clamp((heightMap[idx] - heightMin) * invSpan, 0, 1) * 255);
       }
     }
+    this.heightTex.needsUpdate = true;
+  }
 
+  /** Serialize `heightMap` as a 16-bit quantized base64 string (undefined on flat terrains). */
+  public heightMapToBase64(): { base64: string; heightMin: number; heightMax: number } | undefined {
+    if (!this.hasElevation) return undefined;
+    const count = this.heightMap.length;
+    const bytes = new Uint8Array(count * 2);
+    const lo = this.heightMin;
+    const hi = this.heightMax;
+    const invSpan = 1 / Math.max(0.0001, hi - lo);
+    for (let i = 0; i < count; i++) {
+      const q = clamp(Math.round((this.heightMap[i] - lo) * invSpan * 65535), 0, 65535);
+      bytes[i * 2 + 0] = q & 0xff;
+      bytes[i * 2 + 1] = (q >>> 8) & 0xff;
+    }
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return { base64: btoa(binary), heightMin: lo, heightMax: hi };
+  }
+
+  /** Restore `heightMap` from a 16-bit quantized base64 payload. */
+  public setHeightMapFromBase64(base64: string, heightMin: number, heightMax: number): void {
+    const binary = atob(base64);
+    const count = this.resolution * this.resolution;
+    if (binary.length !== count * 2) return;
+    const heights = new Float32Array(count);
+    const span = heightMax - heightMin;
+    for (let i = 0; i < count; i++) {
+      const lo = binary.charCodeAt(i * 2 + 0);
+      const hi = binary.charCodeAt(i * 2 + 1);
+      heights[i] = heightMin + ((lo | (hi << 8)) / 65535) * span;
+    }
+    this.setHeightMap(heights);
+  }
+
+  /** Build a TerrainGrid directly from a procedural Level 1 generation output. */
+  public static fromGeneratedLevel1(world: GeneratedLevel1World): TerrainGrid {
+    const grid = new TerrainGrid(world.resolution, world.worldSize);
+    grid.data.set(world.terrainData);
     grid.texture.needsUpdate = true;
+    grid.setHeightMap(world.heightMap);
     return grid;
+  }
+
+  /**
+   * Bake the Act 1 natural rolling hills, meandering river with asymmetric banks,
+   * shallow ford, and frayed dark dirt trails using the seeded procedural generator.
+   */
+  public static bakeAct1Harbor(resolution = 512, worldSize = 128): TerrainGrid {
+    const world = generateLevel1World(DEFAULT_LEVEL1_GEN_CONFIG, resolution, worldSize);
+    return TerrainGrid.fromGeneratedLevel1(world);
   }
 }

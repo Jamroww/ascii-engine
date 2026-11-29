@@ -9,7 +9,7 @@ import type { WaterLight, WaterRock } from '../rendering/WaterLayer';
 import type { V2RenderConfig } from '../rendering/V2RenderConfig';
 import { WeatherLayer } from '../rendering/WeatherLayer';
 import { ForestLayer, generateRiversideForest } from '../rendering/ForestLayer';
-import type { TreePlacement } from '../rendering/ForestLayer';
+import type { TreeKind, TreePlacement } from '../rendering/ForestLayer';
 import { BuildingLayer } from '../rendering/BuildingLayer';
 import type { BuildingPlacement } from '../rendering/BuildingLayer';
 import { WorldModelsLayer } from '../rendering/WorldModelsLayer';
@@ -17,6 +17,13 @@ import type { WorldModelPlacement } from '../rendering/WorldModelsLayer';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { LevelData, PlacedEntity } from '../data/levelTypes';
 import { getLevelTheme, clonePalette, hexToColor, type LevelTheme } from './LevelTheme';
+import {
+  DEFAULT_LEVEL1_GEN_CONFIG,
+  generateLevel1World,
+  type ExtraExclusionZone,
+  type GeneratedLevel1World,
+  type RuinPad,
+} from '../world/ProceduralWorldGen';
 
 /**
  * Owns the active level: its `LevelData`, `TerrainGrid`, and the world layers
@@ -29,6 +36,7 @@ export class LevelManager {
   private terrain!: TerrainGrid;
   private theme: LevelTheme = getLevelTheme('act1_harbor');
   private readonly engine: Engine;
+  private level1World: GeneratedLevel1World | null = null;
 
   /** Custom levels loaded via the Level Loader (selectable from the UI). */
   private readonly customLevels = new Map<string, LevelData>();
@@ -47,84 +55,78 @@ export class LevelManager {
     this.engine = engine;
   }
 
+  private static buildEntityTreeExclusions(entities: readonly PlacedEntity[]): ExtraExclusionZone[] {
+    const out: ExtraExclusionZone[] = [];
+    for (const e of entities) {
+      if (e.kind === 'enemy' || e.kind === 'tree') continue;
+      const radius =
+        e.kind === 'building'
+          ? 4.4
+          : e.kind === 'npc'
+            ? 2.8
+            : e.kind === 'shrine' || e.kind === 'node'
+              ? 3.0
+              : 2.6;
+      out.push({ x: e.x, y: e.y, radius });
+    }
+    return out;
+  }
+
   public static createDefaultVillageLevel(): LevelData {
-    const terrain = TerrainGrid.bakeAct1Harbor();
+    // Intact houses/cottages are removed in Pass 2 and replaced by modular ruins
+    // (`keep`, `wreck`, `pillars`) generated on the Level 1 RuinPads. Keep essential
+    // interactive props, NPCs, progression shrines/nodes, and enemy encounters seated
+    // cleanly on the natural hills & open ruin courtyards.
+    const baseEntities: PlacedEntity[] = [
+      // --- Zone 1: Wrecked foundation ambush (west of spawn along dirt trail) ---
+      { id: 'enemy_alley_stalker_1', kind: 'enemy', assetId: 'blight_stalker', x: -12, y: -4, group: 'alley' },
+      { id: 'enemy_alley_stalker_2', kind: 'enemy', assetId: 'blight_stalker', x: -16, y: 1, group: 'alley' },
+      { id: 'enemy_alley_spitter_1', kind: 'enemy', assetId: 'spore_spitter', x: -10, y: 2, group: 'alley' },
 
-    const entities: PlacedEntity[] = [
-      // --- Zone 1: Harbor & lantern pier (south-center) ---
-      { id: 'village_dock', kind: 'building', assetId: 'village_dock', x: 2, y: -13 },
-      { id: 'fishing_boat', kind: 'prop', assetId: 'fishing_boat', x: 6, y: -14 },
-
-      // --- Zone 2: Alleyway ambush (west & north bay arc) ---
-      { id: 'cottage_fisher_1', kind: 'building', assetId: 'cottage_fisher', x: -18, y: -8 },
-      { id: 'cottage_boathouse_1', kind: 'building', assetId: 'cottage_boathouse', x: -24, y: -2 },
-      { id: 'cottage_fisher_2', kind: 'building', assetId: 'cottage_fisher', x: -14, y: 2 },
-      { id: 'cottage_fisher_3', kind: 'building', assetId: 'cottage_fisher', x: -24, y: 8 },
-      { id: 'cottage_boathouse_2', kind: 'building', assetId: 'cottage_boathouse', x: -12, y: 8 },
-      { id: 'cottage_fisher_4', kind: 'building', assetId: 'cottage_fisher', x: -16, y: -14 },
-
-      { id: 'barricade_alley_1', kind: 'prop', assetId: 'alley_barricade', x: -13, y: -2 },
-      { id: 'barricade_alley_2', kind: 'prop', assetId: 'alley_barricade', x: -25, y: 3 },
-      { id: 'fence_alley_1', kind: 'building', assetId: 'fence_stone_wall', x: -19, y: 1 },
-      { id: 'fence_alley_2', kind: 'building', assetId: 'fence_stone_wall', x: -23, y: 6 },
-      { id: 'prop_barrels_1', kind: 'prop', assetId: 'prop_barrels_crates', x: -16, y: -6 },
-      { id: 'prop_fish_rack_1', kind: 'prop', assetId: 'prop_drying_fish_rack', x: -20, y: -5 },
-
-      { id: 'enemy_alley_stalker_1', kind: 'enemy', assetId: 'blight_stalker', x: -15, y: 0, group: 'alley' },
-      { id: 'enemy_alley_stalker_2', kind: 'enemy', assetId: 'blight_stalker', x: -18, y: 5, group: 'alley' },
-      { id: 'enemy_alley_spitter_1', kind: 'enemy', assetId: 'spore_spitter', x: -12, y: 4, group: 'alley' },
-
-      // --- Zone 3: Survivor clearing & pine woods (north-west) ---
-      { id: 'cottage_survivors', kind: 'building', assetId: 'cottage_fisher', x: -31, y: 13 },
-      { id: 'prop_campfire', kind: 'prop', assetId: 'prop_campfire_ring', x: -28, y: 10 },
-      { id: 'npc_ferryman', kind: 'npc', assetId: 'npc_ferryman', x: -26, y: 9 },
-      { id: 'npc_lantern_keeper', kind: 'npc', assetId: 'npc_lantern_keeper', x: -30, y: 11 },
-      { id: 'npc_elder', kind: 'npc', assetId: 'npc_elder', x: -29, y: 13 },
-      { id: 'npc_herbalist', kind: 'npc', assetId: 'npc_herbalist', x: -27, y: 14 },
-
-      { id: 'tree_pine_1', kind: 'tree', assetId: 'tree_pine', x: -34, y: 4 },
-      { id: 'tree_pine_2', kind: 'tree', assetId: 'tree_pine', x: -33, y: 8 },
-      { id: 'tree_pine_3', kind: 'tree', assetId: 'tree_pine', x: -32, y: 16 },
-      { id: 'tree_pine_4', kind: 'tree', assetId: 'tree_pine', x: -24, y: 16 },
-      { id: 'tree_oak_1', kind: 'tree', assetId: 'tree_oak', x: -31, y: 6 },
-      { id: 'tree_oak_2', kind: 'tree', assetId: 'tree_oak', x: -25, y: 14 },
+      // --- Zone 2: Survivor clearing, broken colonnade & shrine (north-west) ---
+      { id: 'prop_campfire', kind: 'prop', assetId: 'prop_campfire_ring', x: -27, y: 10 },
+      { id: 'npc_ferryman', kind: 'npc', assetId: 'npc_ferryman', x: -25.5, y: 9.5 },
+      { id: 'npc_lantern_keeper', kind: 'npc', assetId: 'npc_lantern_keeper', x: -28.8, y: 11 },
+      { id: 'npc_elder', kind: 'npc', assetId: 'npc_elder', x: -27.5, y: 12.6 },
+      { id: 'npc_herbalist', kind: 'npc', assetId: 'npc_herbalist', x: -25.5, y: 12.2 },
 
       { id: 'light_shrine', kind: 'shrine', assetId: 'light_shrine', x: -28, y: 19 },
-      { id: 'poison_node_trail', kind: 'node', assetId: 'poison_node', x: -16, y: 22 },
+      { id: 'poison_node_trail', kind: 'node', assetId: 'poison_node', x: -16, y: 21 },
 
-      // --- Zone 4: Blighted river, bridge & castle courtyard (north-east) ---
-      { id: 'tree_wilted_1', kind: 'tree', assetId: 'tree_wilted', x: 6, y: 24 },
-      { id: 'tree_wilted_2', kind: 'tree', assetId: 'tree_wilted', x: 10, y: 28 },
-      { id: 'tree_wilted_3', kind: 'tree', assetId: 'tree_wilted', x: 14, y: 33 },
-      { id: 'tree_wilted_4', kind: 'tree', assetId: 'tree_wilted', x: 18, y: 38 },
-      { id: 'tree_wilted_5', kind: 'tree', assetId: 'tree_wilted', x: 24, y: 40 },
-      { id: 'tree_wilted_6', kind: 'tree', assetId: 'tree_wilted', x: 30, y: 38 },
-
-      { id: 'boulder_river_1', kind: 'boulder', assetId: 'rock_river_boulder', x: 8, y: 22 },
-      { id: 'boulder_river_2', kind: 'boulder', assetId: 'rock_river_boulder', x: 13, y: 29 },
-      { id: 'boulder_river_3', kind: 'boulder', assetId: 'rock_river_boulder', x: 17, y: 35 },
-
-      { id: 'poison_node_river', kind: 'node', assetId: 'poison_node', x: 10, y: 26 },
-
-      { id: 'enemy_patrol_stalker_1', kind: 'enemy', assetId: 'blight_stalker', x: 12, y: 30, group: 'patrol' },
-      { id: 'enemy_patrol_spitter_1', kind: 'enemy', assetId: 'spore_spitter', x: 15, y: 34, group: 'patrol' },
-      { id: 'enemy_patrol_stalker_2', kind: 'enemy', assetId: 'blight_stalker', x: 19, y: 40, group: 'patrol' },
-
-      { id: 'stone_bridge', kind: 'building', assetId: 'stone_bridge', x: 28, y: 45 },
-      { id: 'castle_watchtower', kind: 'building', assetId: 'castle_watchtower', x: 33, y: 45 },
-      { id: 'castle_gatehouse', kind: 'building', assetId: 'castle_gatehouse', x: 24, y: 49 },
-
-      { id: 'castle_warden', kind: 'enemy', assetId: 'castle_warden', x: 26, y: 47, group: 'boss' },
+      // --- Zone 3: River ford patrol & blighted approach (north-east) ---
+      { id: 'poison_node_river', kind: 'node', assetId: 'poison_node', x: 5, y: 21 },
+      { id: 'enemy_patrol_stalker_1', kind: 'enemy', assetId: 'blight_stalker', x: 20, y: 26, group: 'patrol' },
+      { id: 'enemy_patrol_spitter_1', kind: 'enemy', assetId: 'spore_spitter', x: 25, y: 31, group: 'patrol' },
+      { id: 'enemy_patrol_stalker_2', kind: 'enemy', assetId: 'blight_stalker', x: 29, y: 40, group: 'patrol' },
     ];
+
+    const world = generateLevel1World(
+      DEFAULT_LEVEL1_GEN_CONFIG,
+      512,
+      128,
+      LevelManager.buildEntityTreeExclusions(baseEntities),
+    );
+    const keepPad = world.ruinPads.find((p) => p.kind === 'keep') ?? { x: 26, z: 48 };
+    const entities: PlacedEntity[] = [
+      ...baseEntities,
+      // Seat the Castle Warden cleanly inside the open breached courtyard of the ruined keep.
+      { id: 'castle_warden', kind: 'enemy', assetId: 'castle_warden', x: keepPad.x, y: keepPad.z, group: 'boss' },
+    ];
+
+    const terrain = TerrainGrid.fromGeneratedLevel1(world);
+    const heightPayload = terrain.heightMapToBase64();
 
     return {
       id: 'act1_harbor',
-      name: 'Act 1 — Harbor to Castle',
+      name: 'Act 1 — Moonlit Ruins',
       worldSize: terrain.worldSize,
       gridResolution: terrain.resolution,
       terrainBase64: terrain.toBase64(),
-      forestSeed: 42,
-      spawn: { x: 2, y: -16 },
+      heightMapBase64: heightPayload?.base64,
+      heightMin: heightPayload?.heightMin,
+      heightMax: heightPayload?.heightMax,
+      forestSeed: DEFAULT_LEVEL1_GEN_CONFIG.seed,
+      spawn: world.spawn,
       entities,
     };
   }
@@ -163,6 +165,11 @@ export class LevelManager {
 
   public getTerrain(): TerrainGrid {
     return this.terrain;
+  }
+
+  /** Reserved flattened ruin pads generated for Level 1 (used in Pass 2). */
+  public getRuinPads(): readonly RuinPad[] {
+    return this.level1World?.ruinPads ?? [];
   }
 
   /** NPCs, poison nodes and light shrines the player can interact with. */
@@ -209,17 +216,38 @@ export class LevelManager {
       }
     }
     this.terrain = TerrainGrid.fromBase64(data.terrainBase64, data.gridResolution, data.worldSize);
+    if (
+      data.heightMapBase64 !== undefined &&
+      data.heightMin !== undefined &&
+      data.heightMax !== undefined
+    ) {
+      this.terrain.setHeightMapFromBase64(data.heightMapBase64, data.heightMin, data.heightMax);
+    }
+    if (data.id === 'act1_harbor') {
+      const seed = data.forestSeed || DEFAULT_LEVEL1_GEN_CONFIG.seed;
+      this.level1World = generateLevel1World(
+        { ...DEFAULT_LEVEL1_GEN_CONFIG, seed },
+        data.gridResolution,
+        data.worldSize,
+        LevelManager.buildEntityTreeExclusions(data.entities),
+      );
+      if (!this.terrain.hasElevation) {
+        this.terrain.setHeightMap(this.level1World.heightMap);
+      }
+    } else {
+      this.level1World = null;
+    }
     this.engine.setTerrain(this.terrain);
     this.engine.setSpawnPoint(data.spawn.x, data.spawn.y);
     this.engine.setPlayerPosition(data.spawn.x, data.spawn.y);
     this.engine.resetCombatState();
     this.engine.progression.reset();
 
+    this.rebuildWorldModels();
     this.rebuildWater();
     this.rebuildGroundAndGrass();
     this.rebuildForest();
     this.rebuildBuilding();
-    this.rebuildWorldModels();
     this.rebuildWeather();
     this.rebuildColliders();
     this.rebuildEnemies();
@@ -277,9 +305,10 @@ export class LevelManager {
     this.weather?.setLightingColors(overall, ambient);
   }
 
-  /** Keep ground finite-difference normal relief aligned with the key light. */
+  /** Keep ground & typographic spire contour lighting aligned with the key light. */
   public setKeyLightDir(dir: THREE.Vector3): void {
     this.ground?.setKeyLightDir(dir);
+    this.forest?.setKeyLightDir(dir);
   }
 
   /** Live-update the water base tint from the palette Water channel. */
@@ -292,10 +321,11 @@ export class LevelManager {
     this.worldModels?.setStructureTint(hex);
   }
 
-  /** Push live V2.2 lookdev config into ground, foliage, fog, and water layers. */
+  /** Push live V2.2 lookdev config into ground, foliage, forest spires, fog, and water layers. */
   public setRenderConfig(config: Readonly<V2RenderConfig>): void {
     this.ground?.setConfig(config);
     this.grass?.setConfig(config);
+    this.forest?.setConfig(config);
     this.weather?.setConfig(config);
     this.water?.setConfig(config);
   }
@@ -350,8 +380,10 @@ export class LevelManager {
 
   /** Rebuild the layers that bake terrain into their geometry after a brush stroke. */
   public rebuildTerrainDependents(): void {
+    this.rebuildWorldModels();
     this.rebuildGroundAndGrass();
     this.rebuildForest();
+    this.water?.setRocks(this.collectWaterRocks());
     this.rebuildColliders();
   }
 
@@ -362,11 +394,16 @@ export class LevelManager {
     }
     const customAssets = AssetRegistry.getCustomPngAssets().filter((a) => referenced.has(a.id));
 
+    const heightPayload = this.terrain.heightMapToBase64();
+
     return {
       ...this.data,
       worldSize: this.terrain.worldSize,
       gridResolution: this.terrain.resolution,
       terrainBase64: this.terrain.toBase64(),
+      heightMapBase64: heightPayload?.base64,
+      heightMin: heightPayload?.heightMin,
+      heightMax: heightPayload?.heightMax,
       entities: this.data.entities.map((e) => ({ ...e })),
       palette: clonePalette(this.theme.palette),
       customAssets,
@@ -489,9 +526,32 @@ export class LevelManager {
     return lights;
   }
 
-  /** River boulders, shoreline rocks, and water-adjacent props for 2D potential-flow deflection. */
+  /** River boulders, shoreline stones, and water-adjacent props for 2D potential-flow deflection. */
   private collectWaterRocks(): WaterRock[] {
     const rocks: WaterRock[] = [];
+
+    // Procedural Level 1 river boulders & larger shoreline bank stones touching water.
+    if (this.data.id === 'act1_harbor' && this.level1World) {
+      for (const b of this.level1World.riverBoulders) {
+        rocks.push({
+          x: b.x,
+          y: b.z,
+          radius: Math.max(0.5, b.radius),
+          height: b.height,
+        });
+      }
+      for (const s of this.level1World.bankStones) {
+        if (s.radius < 0.38) continue;
+        if (this.terrain.getHeightAt(s.x, s.z) > 0.12) continue;
+        rocks.push({
+          x: s.x,
+          y: s.z,
+          radius: Math.max(0.38, s.radius),
+          height: s.height,
+        });
+      }
+    }
+
     for (const e of this.data.entities) {
       if (e.kind === 'enemy' || e.kind === 'npc') continue;
       if (e.kind === 'boulder') {
@@ -524,9 +584,14 @@ export class LevelManager {
     return rocks;
   }
 
-  /** Shadow footprints (trees, buildings, props) that darken the grass. */
+  /** Shadow footprints (trees, buildings, ruin walls, outcrops, props) that darken the grass. */
   private collectGrassDarkSpots(): GrassDarkSpot[] {
     const spots: GrassDarkSpot[] = [];
+    if (this.worldModels) {
+      for (const s of this.worldModels.getProceduralGrassDarkSpots()) {
+        spots.push(s);
+      }
+    }
     for (const e of this.data.entities) {
       switch (e.kind) {
         case 'tree':
@@ -549,9 +614,18 @@ export class LevelManager {
     return spots;
   }
 
-  /** Building footprints whose grass blades + wildflowers are hidden entirely. */
+  /**
+   * Solid structural footprints whose grass blades + wildflowers are hidden.
+   * For Level 1 ruins, exclusions come only from solid wall segments, towers, and rubble
+   * mounds so open ruin courtyards & fallen pillar clearings grow grass and flowers naturally.
+   */
   private collectBuildingExclusions(): GrassExclusion[] {
     const exclusions: GrassExclusion[] = [];
+    if (this.worldModels) {
+      for (const ex of this.worldModels.getProceduralGrassExclusions()) {
+        exclusions.push(ex);
+      }
+    }
     for (const e of this.data.entities) {
       if (e.kind !== 'building') continue;
       exclusions.push({ x: e.x, y: e.y, radius: 3.6 });
@@ -564,9 +638,12 @@ export class LevelManager {
     if (this.forest) {
       this.forest.rebuild(placements);
     } else {
-      this.forest = new ForestLayer(placements);
+      this.forest = new ForestLayer(placements, this.engine.renderConfig);
       this.engine.addLayer(this.forest);
     }
+    this.forest.setKeyLightDir(
+      new THREE.Vector3(this.theme.sunPosition.x, this.theme.sunPosition.y, this.theme.sunPosition.z),
+    );
   }
 
   private rebuildBuilding(): void {
@@ -581,10 +658,12 @@ export class LevelManager {
 
   private rebuildWorldModels(): void {
     const placements = this.buildWorldModelPlacements();
+    const procWorld = this.data.id === 'act1_harbor' ? this.level1World : null;
+    const procTerrain = procWorld ? this.terrain : null;
     if (this.worldModels) {
-      this.worldModels.rebuild(placements);
+      this.worldModels.rebuild(placements, procWorld, procTerrain);
     } else {
-      this.worldModels = new WorldModelsLayer(placements);
+      this.worldModels = new WorldModelsLayer(placements, procWorld, procTerrain);
       this.engine.addLayer(this.worldModels);
     }
   }
@@ -603,18 +682,60 @@ export class LevelManager {
     }
   }
 
+  private mapTreeEntityKind(assetId: string): TreeKind {
+    if (assetId === 'tree_wilted' || assetId === 'wilted_tree') return 'wilted';
+    if (assetId === 'tree_oak' || assetId === 'gnarled_oak') return 'oak';
+    if (assetId === 'tree_pine' || assetId === 'ancient_pine') return 'pine';
+    return AssetRegistry.getTreeAsset(assetId).kind;
+  }
+
   private buildTreePlacements(): TreePlacement[] {
-    // Level 2 is an endless wheatfield with no perimeter forest ring.
-    const procedural =
-      this.theme.id === 'act2_wheatfield'
-        ? []
-        : generateRiversideForest(this.terrain, this.data.forestSeed);
+    // Level 2 is an endless wheatfield with no perimeter forest ring (100% untouched).
+    if (this.theme.id === 'act2_wheatfield') {
+      return [];
+    }
+
+    const isAct1 = this.data.id === 'act1_harbor';
+    const procedural: TreePlacement[] = [];
+
+    if (isAct1 && this.level1World) {
+      for (const t of this.level1World.trees) {
+        // Honour live F2 terrain brush edits (water / path painted over a grove).
+        if (this.terrain.getHeightAt(t.worldX, t.worldY) < 0.35) continue;
+        if (this.terrain.getPathMask(t.worldX, t.worldY) > 0.25) continue;
+        procedural.push({
+          kind: t.kind,
+          worldX: t.worldX,
+          worldY: t.worldY,
+          scale: t.scale,
+          elevation: this.terrain.getHeightAt(t.worldX, t.worldY) - 0.12,
+        });
+      }
+    } else {
+      for (const t of generateRiversideForest(this.terrain, this.data.forestSeed)) {
+        procedural.push({
+          ...t,
+          elevation: this.terrain.hasElevation
+            ? this.terrain.getHeightAt(t.worldX, t.worldY) - 0.12
+            : 0,
+        });
+      }
+    }
+
     const manual: TreePlacement[] = [];
     for (const e of this.data.entities) {
       if (e.kind !== 'tree') continue;
-      if (AssetRegistry.isModelAsset(e.assetId)) continue; // 3D hero trees -> world models
-      const asset = AssetRegistry.getTreeAsset(e.assetId);
-      manual.push({ kind: asset.kind, worldX: e.x, worldY: e.y, scale: 1.0 });
+      // On Level 1, route all placed tree entities through ForestLayer's typographic spires;
+      // on non-Act1 maps, preserve legacy model-tree routing if needed.
+      if (!isAct1 && AssetRegistry.isModelAsset(e.assetId)) continue;
+      const elev = this.terrain.hasElevation ? this.terrain.getHeightAt(e.x, e.y) - 0.12 : 0;
+      manual.push({
+        kind: this.mapTreeEntityKind(e.assetId),
+        worldX: e.x,
+        worldY: e.y,
+        scale: 1.05,
+        elevation: elev,
+      });
     }
     return [...procedural, ...manual];
   }
@@ -628,6 +749,7 @@ export class LevelManager {
         asset: AssetRegistry.getBuildingAsset(e.assetId),
         worldX: e.x,
         worldY: e.y,
+        elevation: this.terrain.hasElevation ? this.terrain.getHeightAt(e.x, e.y) - 0.15 : 0,
       });
     }
     return placements;
@@ -635,9 +757,28 @@ export class LevelManager {
 
   private buildWorldModelPlacements(): WorldModelPlacement[] {
     const placements: WorldModelPlacement[] = [];
+    const isAct1 = this.data.id === 'act1_harbor';
     for (const e of this.data.entities) {
       if (e.kind === 'enemy') continue; // enemies are owned by EnemyManager
+      if (isAct1 && e.kind === 'tree') continue; // Level 1 trees -> ForestLayer typographic spires
       if (!AssetRegistry.isModelAsset(e.assetId)) continue;
+
+      let elevation = 0;
+      if (this.terrain.hasElevation) {
+        const h = this.terrain.getHeightAt(e.x, e.y);
+        if (e.kind === 'npc') {
+          elevation = Math.max(-0.48, h);
+        } else if (
+          e.assetId === 'village_dock' ||
+          e.assetId === 'stone_bridge' ||
+          e.assetId === 'fishing_boat'
+        ) {
+          elevation = Math.max(0.0, h) - 0.15;
+        } else {
+          elevation = h - 0.15;
+        }
+      }
+
       placements.push({
         id: e.id,
         kind: e.kind,
@@ -645,6 +786,7 @@ export class LevelManager {
         purified: e.purified ?? false,
         x: e.x,
         y: e.y,
+        elevation,
         radius: e.radius ?? AssetRegistry.getModelRadius(e.assetId),
         rotation: e.rotation,
         colliders:

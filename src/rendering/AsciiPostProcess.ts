@@ -76,6 +76,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uGroundTex;
   uniform sampler2D uWaterBaseTex;
   uniform sampler2D uGrassTex;
+  uniform sampler2D uCanopyTex;
   uniform sampler2D uAtmoTex;
   uniform sampler2D uWorldTex;
   uniform sampler2D uWorldMaskTex;
@@ -83,6 +84,7 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uCharMaskTex;
   uniform sampler2D uBlackBloomTex;
   uniform sampler2D uAtlasTex;
+  uniform float uHasCanopy;
 
   uniform vec2 uResolution;
   uniform vec2 uWorldCell;
@@ -508,10 +510,20 @@ const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // ------------------------------------------------------------
+    // 6B. TYPOGRAPHIC \ | / SPIRE TREE CANOPY (Level 1 depth-tested over world & chars)
+    // ------------------------------------------------------------
+    float canopyAlpha = 0.0;
+    if (uHasCanopy > 0.5) {
+      vec4 canopySample = texture2D(uCanopyTex, vUv);
+      canopyAlpha = canopySample.a;
+      comp = mix(comp, canopySample.rgb, canopyAlpha);
+    }
+
+    // ------------------------------------------------------------
     // 7A. STATIC WORLD-LOCKED 8px ASCII MOSS/MIST OVERLAY (Row 0: Q/8/B/0/d/a)
     //     Non-animated world-space FBM mask — zero glyph flipping or flashing.
     // ------------------------------------------------------------
-    bool isMeadow = (!isSolidWorld) && (!isSolidChar) && (!isWaterPixel);
+    bool isMeadow = (!isSolidWorld) && (!isSolidChar) && (!isWaterPixel) && (canopyAlpha < 0.25);
     if (uFogMode != 2 && isMeadow && uFogOpacity > 0.01) {
       vec2 mCellSize = quantizeCell(uFogCell);
       vec2 mCellUv;
@@ -627,6 +639,8 @@ export interface AsciiPostRenderParams {
   /** Player root encoded with G=1.0 in charMaskRT (player-locked); all other characterObjects get G=0.5 (world-locked). */
   playerObject?: THREE.Object3D | null;
   grassScene: THREE.Scene | null;
+  /** Depth-tested Level 1 typographic spire canopy cards (empty/skipped on Level 2). */
+  canopyScene?: THREE.Scene | null;
   atmoScene: THREE.Scene | null;
   weatherScene: THREE.Scene | null;
   overlayScene: THREE.Scene | null;
@@ -641,6 +655,7 @@ export class AsciiPostProcess {
   private readonly charRT: THREE.WebGLRenderTarget;
   private readonly charMaskRT: THREE.WebGLRenderTarget;
   private readonly grassRT: THREE.WebGLRenderTarget;
+  private readonly canopyRT: THREE.WebGLRenderTarget;
   private readonly atmoRT: THREE.WebGLRenderTarget;
   private readonly compositeRT: THREE.WebGLRenderTarget;
   private readonly blackBloomA: THREE.WebGLRenderTarget;
@@ -732,6 +747,7 @@ export class AsciiPostProcess {
     this.charRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.charMaskRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.grassRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
+    this.canopyRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.atmoRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.compositeRT = new THREE.WebGLRenderTarget(1, 1, linearDepth);
     this.blackBloomA = new THREE.WebGLRenderTarget(1, 1, flatLinear);
@@ -782,6 +798,8 @@ export class AsciiPostProcess {
         uGroundTex: { value: this.groundRT.texture },
         uWaterBaseTex: { value: this.waterBaseRT.texture },
         uGrassTex: { value: this.grassRT.texture },
+        uCanopyTex: { value: this.canopyRT.texture },
+        uHasCanopy: { value: 0.0 },
         uAtmoTex: { value: this.atmoRT.texture },
         uWorldTex: { value: this.worldRT.texture },
         uWorldMaskTex: { value: this.worldMaskRT.texture },
@@ -965,6 +983,7 @@ export class AsciiPostProcess {
     this.charRT.setSize(width, height);
     this.charMaskRT.setSize(width, height);
     this.grassRT.setSize(width, height);
+    this.canopyRT.setSize(width, height);
     // Smooth unquantized drifting fog runs at half-res (0.5x), cutting its fill-rate by 75%.
     const halfWidth = Math.max(1, Math.floor(width / 2));
     const halfHeight = Math.max(1, Math.floor(height / 2));
@@ -1049,6 +1068,7 @@ export class AsciiPostProcess {
     renderer: THREE.WebGLRenderer,
     worldCamera: THREE.OrthographicCamera,
     playerPos: THREE.Vector2,
+    playerY = 0,
   ): void {
     const u = this.compositeMaterial.uniforms;
     worldCamera.updateMatrixWorld(true);
@@ -1103,7 +1123,7 @@ export class AsciiPostProcess {
     (u.uWorldAnchorPx.value as THREE.Vector2).set(anchorX, anchorY);
 
     // 2. Player 2x ASCII grid anchored continuously to the player's projected torso.
-    this.projVec.set(playerPos.x, 0.9, -playerPos.y).project(worldCamera);
+    this.projVec.set(playerPos.x, playerY + 0.9, -playerPos.y).project(worldCamera);
     const cPx = (this.projVec.x * 0.5 + 0.5) * width;
     const cPy = (this.projVec.y * 0.5 + 0.5) * height;
     (u.uCharAnchorPx.value as THREE.Vector2).set(cPx, cPy);
@@ -1325,6 +1345,7 @@ export class AsciiPostProcess {
       characterObjects,
       playerObject,
       grassScene,
+      canopyScene,
       atmoScene,
       weatherScene,
       overlayScene,
@@ -1365,7 +1386,7 @@ export class AsciiPostProcess {
     }
 
     worldCamera.updateMatrixWorld(true);
-    this.updateGridLockOffsets(renderer, worldCamera, playerPos);
+    this.updateGridLockOffsets(renderer, worldCamera, playerPos, playerObject ? playerObject.position.y : 0);
 
     worldScene.background = null;
     renderer.shadowMap.autoUpdate = false;
@@ -1556,6 +1577,39 @@ export class AsciiPostProcess {
     }
 
     // ------------------------------------------------------------------
+    // 6B. TYPOGRAPHIC \ | / SPIRE CANOPY -> canopyRT (Level 1 only; skipped on Level 2)
+    // ------------------------------------------------------------------
+    let hasCanopy = false;
+    if (canopyScene) {
+      for (let i = 0; i < canopyScene.children.length; i++) {
+        const ch = canopyScene.children[i];
+        if (!ch.visible) continue;
+        if ((ch as THREE.Mesh).isMesh || ch.children.length > 0) {
+          hasCanopy = true;
+          break;
+        }
+      }
+    }
+    this.compositeMaterial.uniforms.uHasCanopy.value = hasCanopy ? 1.0 : 0.0;
+    if (hasCanopy && canopyScene) {
+      renderer.setRenderTarget(this.canopyRT);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      if (groundObject && prevGroundVisible) groundObject.visible = true;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = false;
+      }
+      worldScene.overrideMaterial = this.depthOnlyMaterial;
+      renderer.render(worldScene, worldCamera);
+      worldScene.overrideMaterial = prevOverride;
+      for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
+        this.activeSkipDepthMeshes[i].visible = true;
+      }
+      if (groundObject) groundObject.visible = false;
+      renderer.render(canopyScene, worldCamera);
+    }
+
+    // ------------------------------------------------------------------
     // 7. HALF-RES SMOOTH DRIFTING FOG -> atmoRT (depth-tested against world solids)
     // ------------------------------------------------------------------
     renderer.setRenderTarget(this.atmoRT);
@@ -1651,6 +1705,7 @@ export class AsciiPostProcess {
     this.charRT.dispose();
     this.charMaskRT.dispose();
     this.grassRT.dispose();
+    this.canopyRT.dispose();
     this.atmoRT.dispose();
     this.compositeRT.dispose();
     this.blackBloomA.dispose();

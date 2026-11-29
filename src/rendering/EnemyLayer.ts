@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { FrameContext, IRenderLayer } from '../core/types';
+import type { TerrainGrid } from '../core/TerrainGrid';
 import { MELEE_TELEGRAPH_GLINT_WINDOW } from '../core/EnemyManager';
 import type { Enemy, EnemyManager } from '../core/EnemyManager';
 import { ENEMY_MODEL_FACTORIES, type EnemyAssetId } from './Enemies';
@@ -35,6 +36,7 @@ export class EnemyLayer implements IRenderLayer {
   public readonly object3D = new THREE.Group();
 
   private readonly manager: EnemyManager;
+  private terrain: TerrainGrid | null = null;
   private readonly entries = new Map<string, EnemyModelEntry>();
 
   private readonly projectileGeometry = new THREE.SphereGeometry(0.32, 8, 6);
@@ -47,6 +49,15 @@ export class EnemyLayer implements IRenderLayer {
 
   constructor(manager: EnemyManager) {
     this.manager = manager;
+  }
+
+  public setTerrain(terrain: TerrainGrid | null): void {
+    this.terrain = terrain;
+  }
+
+  private sampleGroundY(x: number, y: number): number {
+    if (!this.terrain) return 0;
+    return Math.max(-0.48, this.terrain.getHeightAt(x, y));
   }
 
   public update(ctx: FrameContext): void {
@@ -117,7 +128,8 @@ export class EnemyLayer implements IRenderLayer {
 
   private applyEnemy(entry: EnemyModelEntry, enemy: Enemy, ctx: FrameContext): void {
     const model = entry.model;
-    model.position.set(enemy.x, 0, -enemy.y);
+    const groundY = this.sampleGroundY(enemy.x, enemy.y);
+    model.position.set(enemy.x, groundY, -enemy.y);
 
     // Face movement, or the player when stationary.
     let fx = enemy.vx;
@@ -188,7 +200,7 @@ export class EnemyLayer implements IRenderLayer {
     if (glint) {
       const g = 1 - enemy.stateTimer / MELEE_TELEGRAPH_GLINT_WINDOW;
       ring.visible = true;
-      ring.position.set(enemy.x, 0.15, -enemy.y);
+      ring.position.set(enemy.x, groundY + 0.15, -enemy.y);
       ring.scale.setScalar(0.6 + g * 1.3);
       ringMat.opacity = (0.25 + 0.75 * g) * (0.6 + 0.4 * glintPulse);
     } else {
@@ -220,7 +232,7 @@ export class EnemyLayer implements IRenderLayer {
         continue;
       }
       mesh.visible = true;
-      mesh.position.set(proj.x, 0.6, -proj.y);
+      mesh.position.set(proj.x, this.sampleGroundY(proj.x, proj.y) + 0.6, -proj.y);
 
       const mat = mesh.material as THREE.MeshStandardMaterial;
       const pulse = 0.75 + 0.25 * Math.sin(ctx.elapsed * 18 + i * 1.7);
@@ -266,7 +278,7 @@ export class EnemyLayer implements IRenderLayer {
         continue;
       }
       mesh.visible = true;
-      mesh.position.set(proj.x, 0.6, -proj.y);
+      mesh.position.set(proj.x, this.sampleGroundY(proj.x, proj.y) + 0.6, -proj.y);
 
       const mat = mesh.material as THREE.MeshStandardMaterial;
       mat.emissive.setRGB(0.9, 0.96, 1.0);
@@ -293,7 +305,7 @@ export class EnemyLayer implements IRenderLayer {
         continue;
       }
       mesh.visible = true;
-      mesh.position.set(clash.x, 0.15, -clash.y);
+      mesh.position.set(clash.x, this.sampleGroundY(clash.x, clash.y) + 0.15, -clash.y);
       const p = Math.min(1, clash.age / CLASH_SPARK_DURATION);
       mesh.scale.setScalar(0.3 + p * 2.2);
       (mesh.material as THREE.MeshBasicMaterial).opacity = 1 - p;
@@ -315,7 +327,7 @@ export class EnemyLayer implements IRenderLayer {
         continue;
       }
       mesh.visible = true;
-      mesh.position.set(wave.x, 0.2, -wave.y);
+      mesh.position.set(wave.x, this.sampleGroundY(wave.x, wave.y) + 0.2, -wave.y);
       const p = Math.min(1, wave.age / wave.life);
       mesh.scale.setScalar(0.5 + p * 5.5);
       const mat = mesh.material as THREE.MeshBasicMaterial;

@@ -37,8 +37,8 @@ export interface GrassOptions {
   config?: Readonly<V2RenderConfig>;
 }
 
-const MAX_DARK_SPOTS = 16;
-const MAX_EXCLUSIONS = 16;
+const MAX_DARK_SPOTS = 24;
+const MAX_EXCLUSIONS = 32;
 const GRASS_RING = 36;
 // 126 x 126 jittered uniform grid = 15,876 quads (~14,817 active at default packing 2.8),
 // each carrying 4-6 evenly spaced straight blades for a dense wall-to-wall carpet.
@@ -254,11 +254,15 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
   uniform vec2 uPlayerPos;
   uniform float uRing;
   uniform highp sampler2D uTerrainMap;
+  uniform highp sampler2D uHeightMap;
+  uniform float uHeightMin;
+  uniform float uHeightMax;
+  uniform float uHasElevation;
   uniform float uWorldSize;
   uniform float uSdfRange;
-  uniform vec4 uCull[16];
+  uniform vec4 uCull[${MAX_EXCLUSIONS}];
   uniform float uCullCount;
-  uniform vec4 uDarkSpots[16];
+  uniform vec4 uDarkSpots[${MAX_DARK_SPOTS}];
   uniform float uDarkCount;
   uniform float uHeightScale;
   uniform float uSwayAmp;
@@ -288,8 +292,14 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     vec2 rel = mod(basePos2D - uPlayerPos + uRing * 0.5, uRing) - uRing * 0.5;
     vec2 wrapped = uPlayerPos + rel;
 
+    // Sample terrain + elevation before frustum cull so elevated hilltops never clip prematurely.
+    vec2 terrainUv = (wrapped + uWorldSize * 0.5) / uWorldSize;
+    float groundH = uHasElevation > 0.5
+      ? mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r)
+      : 0.0;
+
     // Fast clip-space frustum cull before terrain/dark-spot/wind work so off-screen quads cost near zero.
-    vec4 anchorClip = projectionMatrix * viewMatrix * vec4(wrapped.x, 0.0, -wrapped.y, 1.0);
+    vec4 anchorClip = projectionMatrix * viewMatrix * vec4(wrapped.x, groundH, -wrapped.y, 1.0);
     if (abs(anchorClip.x) > anchorClip.w * 1.12 || abs(anchorClip.y) > anchorClip.w * 1.16) {
       vGlyphIdx = 0.0;
       vGlyphVar = 1.0;
@@ -301,12 +311,12 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
-    // Hide quads inside water, on the dirt footpath, inside buildings, or in Level 2's clearing.
-    vec2 terrainUv = (wrapped + uWorldSize * 0.5) / uWorldSize;
+    // Hide quads inside water, below wet riverbank level, on dirt footpaths, inside buildings, or in Level 2's clearing.
     vec4 t = texture2D(uTerrainMap, terrainUv);
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
-    float underwater = edgeDist < 0.35 ? 1.0 : 0.0;
+    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
     float hide = underwater;
+    float pathHeightMul = 1.0;
 
     // F2 Grass Override Paint Mask (A channel): 128 == neutral, > 180 (0.72) == force
     // grass ON (even across paths/clearings, never underwater), < 75 (0.30) == force OFF.
@@ -315,12 +325,23 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
       float grassOn = t.a > 0.72 ? 1.0 : 0.0;
       if (grassOff > 0.5) {
         hide = 1.0;
-      } else if (grassOn < 0.5 && t.b > 0.55) {
-        hide = 1.0;
+      } else if (grassOn < 0.5) {
+        if (uHasElevation > 0.5) {
+          // Level 1 frayed dirt path shoulders: thin density smoothly and shorten edge blades.
+          if (t.b > 0.74) {
+            hide = 1.0;
+          } else if (t.b > 0.14) {
+            float thinProb = smoothstep(0.14, 0.72, t.b);
+            if (aVariety < thinProb * 0.92) hide = 1.0;
+            pathHeightMul = 1.0 - 0.52 * thinProb;
+          }
+        } else if (t.b > 0.55) {
+          hide = 1.0;
+        }
       }
     }
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
       if (float(i) >= uCullCount) break;
       vec4 c = uCull[i];
       if (distance(wrapped, c.xy) < c.z) hide = 1.0;
@@ -360,7 +381,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
 
     // Tree / building dark-spot shadow footprints (combined with live directional shadow map in fragment shader).
     float spotShadow = 1.0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < ${MAX_DARK_SPOTS}; i++) {
       if (float(i) >= uDarkCount) break;
       vec4 s = uDarkSpots[i];
       float d = distance(wrapped, s.xy);
@@ -380,7 +401,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
     float fineScale = (aScale * packWidth) / max(0.5, uGrassFineness);
     float wheatWidthBoost = mix(1.0, 1.14, clamp(uHeightScale - 1.0, 0.0, 1.0));
     float scaleX = fineScale * aSizeVar.x * wheatWidthBoost * visibleScale;
-    float scaleY = fineScale * aSizeVar.y * uHeightScale * visibleScale;
+    float scaleY = fineScale * aSizeVar.y * uHeightScale * pathHeightMul * visibleScale;
 
     float ca = cos(rotAngle);
     float sa = sin(rotAngle);
@@ -392,7 +413,7 @@ const GRASS_VERTEX_SHADER = /* glsl */ `
 
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-    vec3 anchor = vec3(wrapped.x + push2D.x, 0.0, -(wrapped.y + push2D.y));
+    vec3 anchor = vec3(wrapped.x + push2D.x, groundH, -(wrapped.y + push2D.y));
     vec3 worldPos = anchor + camRight * rx + camUp * ry;
 
     vGlyphVar = 0.86 + 0.28 * aVariety;
@@ -494,9 +515,13 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
   uniform vec2 uPlayerPos;
   uniform float uRing;
   uniform highp sampler2D uTerrainMap;
+  uniform highp sampler2D uHeightMap;
+  uniform float uHeightMin;
+  uniform float uHeightMax;
+  uniform float uHasElevation;
   uniform float uWorldSize;
   uniform float uSdfRange;
-  uniform vec4 uCull[16];
+  uniform vec4 uCull[${MAX_EXCLUSIONS}];
   uniform float uCullCount;
   uniform vec2 uClearingCenter;
   uniform float uClearingRadius;
@@ -520,7 +545,12 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     vec2 rel = mod(basePos2D - uPlayerPos + uRing * 0.5, uRing) - uRing * 0.5;
     vec2 wrapped = uPlayerPos + rel;
 
-    vec4 fClip = projectionMatrix * viewMatrix * vec4(wrapped.x, 0.03, -wrapped.y, 1.0);
+    vec2 terrainUv = (wrapped + uWorldSize * 0.5) / uWorldSize;
+    float groundH = uHasElevation > 0.5
+      ? mix(uHeightMin, uHeightMax, texture2D(uHeightMap, terrainUv).r)
+      : 0.0;
+
+    vec4 fClip = projectionMatrix * viewMatrix * vec4(wrapped.x, groundH + 0.03, -wrapped.y, 1.0);
     if (abs(fClip.x) > fClip.w * 1.10 || abs(fClip.y) > fClip.w * 1.14) {
       vCol = vec3(0.0);
       vWorldPos = vec3(0.0);
@@ -532,10 +562,9 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     float rimDist = max(abs(rel.x), abs(rel.y));
     float rimFade = 1.0 - smoothstep(uRing * 0.46, uRing * 0.50, rimDist);
 
-    vec2 terrainUv = (wrapped + uWorldSize * 0.5) / uWorldSize;
     vec4 t = texture2D(uTerrainMap, terrainUv);
     float edgeDist = (t.r * 255.0 - 128.0) / 128.0 * uSdfRange;
-    float underwater = edgeDist < 0.35 ? 1.0 : 0.0;
+    float underwater = (edgeDist < 0.35 || (uHasElevation > 0.5 && groundH < 0.14)) ? 1.0 : 0.0;
     float hide = underwater;
 
     if (underwater < 0.5) {
@@ -543,12 +572,12 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
       float grassOn = t.a > 0.72 ? 1.0 : 0.0;
       if (grassOff > 0.5) {
         hide = 1.0;
-      } else if (grassOn < 0.5 && t.b > 0.55) {
+      } else if (grassOn < 0.5 && t.b > (uHasElevation > 0.5 ? 0.34 : 0.55)) {
         hide = 1.0;
       }
     }
 
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < ${MAX_EXCLUSIONS}; i++) {
       if (float(i) >= uCullCount) break;
       vec4 c = uCull[i];
       if (distance(wrapped, c.xy) < c.z) hide = 1.0;
@@ -582,7 +611,7 @@ const FLOWER_VERTEX_SHADER = /* glsl */ `
     float sc = (1.0 / max(0.6, uGrassFineness)) * visibleScale;
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-    vec3 anchor = vec3(wrapped.x, 0.03 * uHeightScale, -wrapped.y);
+    vec3 anchor = vec3(wrapped.x, groundH + 0.03 * uHeightScale, -wrapped.y);
     vec3 wp = anchor + camRight * (position.x * sc + sway) + camUp * (position.y * sc * mix(1.0, uHeightScale, 0.55));
     vWorldPos = wp;
     gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
@@ -658,6 +687,17 @@ export class GrassLayer implements IRenderLayer {
   private readonly material: THREE.ShaderMaterial;
   private readonly flowerMaterial: THREE.ShaderMaterial;
   private readonly maxPlaced: number;
+
+  // Full-map exclusion / dark-spot lists with zero-allocation top-K spatial selection around the player.
+  private allDarkSpots: GrassDarkSpot[] = [];
+  private allExclusions: GrassExclusion[] = [];
+  private readonly nearestDarkSpots: GrassDarkSpot[] = [];
+  private readonly nearestDarkDistSq = new Float64Array(MAX_DARK_SPOTS);
+  private readonly nearestExclusions: GrassExclusion[] = [];
+  private readonly nearestExclDistSq = new Float64Array(MAX_EXCLUSIONS);
+  private lastSpatialX = Number.POSITIVE_INFINITY;
+  private lastSpatialY = Number.POSITIVE_INFINITY;
+  private spatialDirty = true;
 
   constructor(terrain: TerrainGrid, options: GrassOptions = {}, count = MAX_GRASS_BLADES, areaSize = GRASS_RING) {
     const cfg = options.config ?? V2_RENDER_DEFAULTS;
@@ -741,6 +781,10 @@ export class GrassLayer implements IRenderLayer {
         uPlayerPos: { value: new THREE.Vector2(0, 0) },
         uRing: { value: areaSize },
         uTerrainMap: { value: terrain.texture },
+        uHeightMap: { value: terrain.heightTex },
+        uHeightMin: { value: terrain.heightMin },
+        uHeightMax: { value: terrain.heightMax },
+        uHasElevation: { value: terrain.hasElevation ? 1.0 : 0.0 },
         uWorldSize: { value: terrain.worldSize },
         uSdfRange: { value: SDF_RANGE },
         uCull: { value: cullUniforms },
@@ -851,6 +895,10 @@ export class GrassLayer implements IRenderLayer {
         uPlayerPos: { value: new THREE.Vector2(0, 0) },
         uRing: { value: areaSize },
         uTerrainMap: { value: terrain.texture },
+        uHeightMap: { value: terrain.heightTex },
+        uHeightMin: { value: terrain.heightMin },
+        uHeightMax: { value: terrain.heightMax },
+        uHasElevation: { value: terrain.hasElevation ? 1.0 : 0.0 },
         uWorldSize: { value: terrain.worldSize },
         uSdfRange: { value: SDF_RANGE },
         uCull: { value: flowerCullUniforms },
@@ -904,24 +952,103 @@ export class GrassLayer implements IRenderLayer {
     fu.uHasDirShadow.value = hasShadow;
   }
 
-  /** Shadow footprints that darken the grass (trees, buildings, props). */
+  /** Shadow footprints that darken the grass (trees, ruin walls, props). */
   public setDarkSpots(spots: GrassDarkSpot[]): void {
-    const value = this.material.uniforms.uDarkSpots.value as Float32Array;
-    const count = Math.min(spots.length, MAX_DARK_SPOTS);
-    for (let i = 0; i < count; i++) {
-      const s = spots[i];
-      value[i * 4 + 0] = s.x;
-      value[i * 4 + 1] = s.y;
-      value[i * 4 + 2] = s.radius;
-      value[i * 4 + 3] = s.strength;
-    }
-    this.material.uniforms.uDarkCount.value = count;
+    this.allDarkSpots = spots;
+    this.spatialDirty = true;
+    this.refreshNearestSpatial(
+      (this.material.uniforms.uPlayerPos.value as THREE.Vector2).x,
+      (this.material.uniforms.uPlayerPos.value as THREE.Vector2).y,
+    );
   }
 
-  /** Building footprints whose grass blades + wildflowers are hidden entirely. */
+  /** Solid structural footprints whose grass blades + wildflowers are hidden (open courtyards stay grassy). */
   public setBuildingExclusions(exclusions: GrassExclusion[]): void {
-    this.writeExclusions(this.material, exclusions);
-    this.writeExclusions(this.flowerMaterial, exclusions);
+    this.allExclusions = exclusions;
+    this.spatialDirty = true;
+    this.refreshNearestSpatial(
+      (this.material.uniforms.uPlayerPos.value as THREE.Vector2).x,
+      (this.material.uniforms.uPlayerPos.value as THREE.Vector2).y,
+    );
+  }
+
+  /** Zero-allocation top-K selection of nearest exclusions & dark spots around the player's 36x36 grass ring. */
+  private refreshNearestSpatial(px: number, py: number): void {
+    const spots = this.nearestDarkSpots;
+    const spotDists = this.nearestDarkDistSq;
+    spots.length = 0;
+    for (let i = 0; i < this.allDarkSpots.length; i++) {
+      const s = this.allDarkSpots[i];
+      const dx = s.x - px;
+      const dy = s.y - py;
+      const dSq = dx * dx + dy * dy;
+      const count = spots.length;
+      if (count < MAX_DARK_SPOTS) {
+        let pos = count;
+        while (pos > 0 && dSq < spotDists[pos - 1]) {
+          spots[pos] = spots[pos - 1];
+          spotDists[pos] = spotDists[pos - 1];
+          pos--;
+        }
+        spots[pos] = s;
+        spotDists[pos] = dSq;
+      } else if (dSq < spotDists[MAX_DARK_SPOTS - 1]) {
+        let pos = MAX_DARK_SPOTS - 1;
+        while (pos > 0 && dSq < spotDists[pos - 1]) {
+          spots[pos] = spots[pos - 1];
+          spotDists[pos] = spotDists[pos - 1];
+          pos--;
+        }
+        spots[pos] = s;
+        spotDists[pos] = dSq;
+      }
+    }
+
+    const darkVal = this.material.uniforms.uDarkSpots.value as Float32Array;
+    for (let i = 0; i < spots.length; i++) {
+      const s = spots[i];
+      darkVal[i * 4 + 0] = s.x;
+      darkVal[i * 4 + 1] = s.y;
+      darkVal[i * 4 + 2] = s.radius;
+      darkVal[i * 4 + 3] = s.strength;
+    }
+    this.material.uniforms.uDarkCount.value = spots.length;
+
+    const excls = this.nearestExclusions;
+    const exclDists = this.nearestExclDistSq;
+    excls.length = 0;
+    for (let i = 0; i < this.allExclusions.length; i++) {
+      const e = this.allExclusions[i];
+      const dx = e.x - px;
+      const dy = e.y - py;
+      const dSq = dx * dx + dy * dy;
+      const count = excls.length;
+      if (count < MAX_EXCLUSIONS) {
+        let pos = count;
+        while (pos > 0 && dSq < exclDists[pos - 1]) {
+          excls[pos] = excls[pos - 1];
+          exclDists[pos] = exclDists[pos - 1];
+          pos--;
+        }
+        excls[pos] = e;
+        exclDists[pos] = dSq;
+      } else if (dSq < exclDists[MAX_EXCLUSIONS - 1]) {
+        let pos = MAX_EXCLUSIONS - 1;
+        while (pos > 0 && dSq < exclDists[pos - 1]) {
+          excls[pos] = excls[pos - 1];
+          exclDists[pos] = exclDists[pos - 1];
+          pos--;
+        }
+        excls[pos] = e;
+        exclDists[pos] = dSq;
+      }
+    }
+
+    this.writeExclusions(this.material, excls);
+    this.writeExclusions(this.flowerMaterial, excls);
+    this.lastSpatialX = px;
+    this.lastSpatialY = py;
+    this.spatialDirty = false;
   }
 
   /** Live-update the blade base/tip colours (Palette Studio). */
@@ -971,10 +1098,18 @@ export class GrassLayer implements IRenderLayer {
   }
 
   public update(ctx: FrameContext): void {
-    (this.material.uniforms.uPlayerPos.value as THREE.Vector2).set(ctx.playerPos.x, ctx.playerPos.y);
+    const px = ctx.playerPos.x;
+    const py = ctx.playerPos.y;
+    (this.material.uniforms.uPlayerPos.value as THREE.Vector2).set(px, py);
     this.material.uniforms.uTime.value = ctx.elapsed;
-    (this.flowerMaterial.uniforms.uPlayerPos.value as THREE.Vector2).set(ctx.playerPos.x, ctx.playerPos.y);
+    (this.flowerMaterial.uniforms.uPlayerPos.value as THREE.Vector2).set(px, py);
     this.flowerMaterial.uniforms.uTime.value = ctx.elapsed;
+
+    const dx = px - this.lastSpatialX;
+    const dy = py - this.lastSpatialY;
+    if (this.spatialDirty || dx * dx + dy * dy > 1.0) {
+      this.refreshNearestSpatial(px, py);
+    }
   }
 
   public dispose(): void {

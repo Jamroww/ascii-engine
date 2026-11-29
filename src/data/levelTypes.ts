@@ -69,6 +69,10 @@ export interface LevelData {
   worldSize: number;
   gridResolution: number;
   terrainBase64: string;
+  /** Optional 16-bit quantized elevation map for rolling terrain (omitted on flat Level 2). */
+  heightMapBase64?: string;
+  heightMin?: number;
+  heightMax?: number;
   forestSeed: number;
   spawn: { x: number; y: number };
   entities: PlacedEntity[];

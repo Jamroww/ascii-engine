@@ -25,6 +25,7 @@ export interface BuildingPlacement {
   asset: BuildingAsset;
   worldX: number; // Bottom-left world X
   worldY: number; // Bottom-left world Y
+  elevation?: number;
   cellSize?: number;
 }
 
@@ -217,11 +218,12 @@ export class BuildingLayer implements IRenderLayer {
         { x: p.worldX + worldW * 0.68, y: p.worldY + worldH * 0.35, radius: footprintRadius },
       );
 
+      const baseElev = p.elevation ?? 0;
       for (const cell of p.asset.cells) {
         // Vertical billboard: cell.x runs east/west, cell.y climbs upward.
         dummy.position.set(
           p.worldX + (cell.x + 0.5) * size,
-          (cell.y + 0.5) * size,
+          baseElev + (cell.y + 0.5) * size,
           -p.worldY,
         );
         dummy.scale.set(size, size, 1);
@@ -258,7 +260,7 @@ export class BuildingLayer implements IRenderLayer {
         spillMesh.rotation.x = -Math.PI / 2;
         spillMesh.position.set(
           p.worldX + l.x * size,
-          0.02,
+          baseElev + 0.02,
           -(p.worldY + (l.y - 1.2) * size),
         );
 

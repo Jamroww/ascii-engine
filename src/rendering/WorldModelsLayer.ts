@@ -1,10 +1,16 @@
 import * as THREE from 'three';
 import type { FrameContext, IRenderLayer } from '../core/types';
+import type { TerrainGrid } from '../core/TerrainGrid';
 import { AssetRegistry } from '../data/AssetRegistry';
 import type { ColliderSpec, EntityKind } from '../data/levelTypes';
+import type { GeneratedLevel1World } from '../world/ProceduralWorldGen';
 import { setLightShrinePurified as applyShrinePurified } from './Progression';
 import { disposeModelTree, setCastShadow, setReceiveShadow } from './modelUtils';
 import { applyV2SurfacePatch, type ProceduralNormalKind } from './ProceduralNormals';
+import {
+  buildLevel1ProceduralStructures,
+  type ProceduralWorldBuildResult,
+} from './RuinsAndRocks';
 
 /** Fixed reusable pool of warm/toxic point lights shared by the whole world. */
 const POOL_SIZE = 6;
@@ -19,6 +25,8 @@ export interface WorldModelPlacement {
   purified: boolean;
   x: number;
   y: number;
+  /** Seated vertical world elevation (defaults to 0 on flat terrains). */
+  elevation?: number;
   radius: number;
   /** Y-axis rotation in radians (custom PNG assets; 0 for native models). */
   rotation?: number;
@@ -54,6 +62,7 @@ export class WorldModelsLayer implements IRenderLayer {
   public readonly object3D = new THREE.Group();
 
   private entries: WorldModelEntry[] = [];
+  private proceduralBuild: ProceduralWorldBuildResult | null = null;
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
 
@@ -61,7 +70,11 @@ export class WorldModelsLayer implements IRenderLayer {
   private readonly poolIntensity: number[] = [];
   private readonly poolOwners: Array<LightSource | null> = [];
 
-  constructor(placements: WorldModelPlacement[]) {
+  constructor(
+    placements: WorldModelPlacement[],
+    proceduralWorld: GeneratedLevel1World | null = null,
+    terrain: TerrainGrid | null = null,
+  ) {
     this.object3D.userData.isWorldReflection = true;
 
     for (let i = 0; i < POOL_SIZE; i++) {
@@ -76,12 +89,17 @@ export class WorldModelsLayer implements IRenderLayer {
       this.object3D.add(light);
     }
 
-    this.rebuild(placements);
+    this.rebuild(placements, proceduralWorld, terrain);
   }
 
-  /** Rebuild every model from a fresh placement list (entities changed). */
-  public rebuild(placements: WorldModelPlacement[]): void {
+  /** Rebuild every placed model + optional Level 1 procedural ruins & stones. */
+  public rebuild(
+    placements: WorldModelPlacement[],
+    proceduralWorld: GeneratedLevel1World | null = null,
+    terrain: TerrainGrid | null = null,
+  ): void {
     this.disposeEntries();
+    this.disposeProcedural();
     this.object3D.clear();
     this.entries = [];
     this.highlightId = null;
@@ -100,10 +118,15 @@ export class WorldModelsLayer implements IRenderLayer {
       this.object3D.add(entry.model);
     }
 
+    if (proceduralWorld && terrain) {
+      this.proceduralBuild = buildLevel1ProceduralStructures(proceduralWorld, terrain);
+      this.object3D.add(this.proceduralBuild.root);
+    }
+
     if (this.structureTintHex) this.applyStructureTint();
   }
 
-  /** Colliders for every placed entity with a positive radius / footprint. */
+  /** Colliders for every placed entity + intact ruin walls, towers, standing pillars, and large rocks. */
   public getColliders(): Array<{ x: number; y: number; radius: number }> {
     const colliders: Array<{ x: number; y: number; radius: number }> = [];
     for (const entry of this.entries) {
@@ -116,7 +139,22 @@ export class WorldModelsLayer implements IRenderLayer {
         colliders.push({ x: p.x, y: p.y, radius: p.radius });
       }
     }
+    if (this.proceduralBuild) {
+      for (const c of this.proceduralBuild.colliders) {
+        colliders.push(c);
+      }
+    }
     return colliders;
+  }
+
+  /** Fine-grained solid-piece grass exclusions (walls, towers, rubble mounds; open courtyards stay grassy). */
+  public getProceduralGrassExclusions(): Array<{ x: number; y: number; radius: number }> {
+    return this.proceduralBuild?.grassExclusions ?? [];
+  }
+
+  /** Shadow dark-spots under procedural ruin walls, towers, outcrops, and standing pillars. */
+  public getProceduralGrassDarkSpots(): Array<{ x: number; y: number; radius: number; strength: number }> {
+    return this.proceduralBuild?.grassDarkSpots ?? [];
   }
 
   /** Swap a shrine between dormant cold stone and purified warm gold. */
@@ -258,6 +296,7 @@ export class WorldModelsLayer implements IRenderLayer {
 
   public dispose(): void {
     this.disposeEntries();
+    this.disposeProcedural();
     for (const light of this.pool) light.dispose();
     this.object3D.clear();
   }
@@ -266,7 +305,7 @@ export class WorldModelsLayer implements IRenderLayer {
 
   private buildEntry(placement: WorldModelPlacement): WorldModelEntry {
     const model = AssetRegistry.getModel(placement.assetId, placement.purified);
-    model.position.set(placement.x, 0, -placement.y);
+    model.position.set(placement.x, placement.elevation ?? 0, -placement.y);
     model.rotation.y = placement.rotation ?? 0;
     setCastShadow(model, true);
     setReceiveShadow(model, true);
@@ -284,8 +323,8 @@ export class WorldModelsLayer implements IRenderLayer {
   private applyStructureTint(): void {
     if (!this.structureTintHex) return;
     const tint = new THREE.Color(this.structureTintHex);
-    for (const entry of this.entries) {
-      entry.model.traverse((node) => {
+    const applyOnRoot = (root: THREE.Object3D): void => {
+      root.traverse((node) => {
         if (!(node instanceof THREE.Mesh)) return;
         const mat = node.material;
         if (!(mat instanceof THREE.MeshStandardMaterial)) return;
@@ -294,6 +333,12 @@ export class WorldModelsLayer implements IRenderLayer {
         if (!base) return;
         mat.color.copy(base).multiply(tint);
       });
+    };
+    for (const entry of this.entries) {
+      applyOnRoot(entry.model);
+    }
+    if (this.proceduralBuild) {
+      applyOnRoot(this.proceduralBuild.root);
     }
   }
 
@@ -302,6 +347,13 @@ export class WorldModelsLayer implements IRenderLayer {
       disposeModelTree(entry.model);
     }
     this.entries = [];
+  }
+
+  private disposeProcedural(): void {
+    if (this.proceduralBuild) {
+      this.proceduralBuild.dispose();
+      this.proceduralBuild = null;
+    }
   }
 }
 
