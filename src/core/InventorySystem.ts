@@ -27,6 +27,19 @@ export class InventorySystem {
   /** Item ids currently carried in the bag (available to equip). */
   bag: string[] = ['lantern_blade', 'river_leather', 'blight_weave'];
 
+  private cachedWeaponId = '';
+  private cachedArmorId = '';
+  private readonly cachedStats: CombatStats = {
+    swordDamage: 20,
+    damageReduction: 0,
+    bonusMaxHp: 0,
+    bonusMaxStamina: 0,
+    speedMultiplier: 1,
+    reach: 1.9,
+    arcHalfAngle: Math.PI / 2.4,
+    weaponTint: { r: 1, g: 1, b: 1 },
+  };
+
   get equippedWeapon(): WeaponItemDef {
     const item = getItem(this.equippedWeaponId);
     return (item ?? getItem(STARTER_WEAPON)) as WeaponItemDef;
@@ -55,18 +68,26 @@ export class InventorySystem {
     }
   }
 
-  getCombatStats(): CombatStats {
-    const weapon = this.equippedWeapon;
-    const armor = this.equippedArmor;
-    return {
-      swordDamage: weapon.damage,
-      damageReduction: armor.damageReduction,
-      bonusMaxHp: armor.bonusMaxHp,
-      bonusMaxStamina: armor.bonusMaxStamina,
-      speedMultiplier: armor.speedMultiplier,
-      reach: weapon.reach,
-      arcHalfAngle: weapon.arcHalfAngle,
-      weaponTint: { ...weapon.tint },
-    };
+  getCombatStats(): Readonly<CombatStats> {
+    if (
+      this.cachedWeaponId !== this.equippedWeaponId ||
+      this.cachedArmorId !== this.equippedArmorId
+    ) {
+      const weapon = this.equippedWeapon;
+      const armor = this.equippedArmor;
+      this.cachedStats.swordDamage = weapon.damage;
+      this.cachedStats.damageReduction = armor.damageReduction;
+      this.cachedStats.bonusMaxHp = armor.bonusMaxHp;
+      this.cachedStats.bonusMaxStamina = armor.bonusMaxStamina;
+      this.cachedStats.speedMultiplier = armor.speedMultiplier;
+      this.cachedStats.reach = weapon.reach;
+      this.cachedStats.arcHalfAngle = weapon.arcHalfAngle;
+      this.cachedStats.weaponTint.r = weapon.tint.r;
+      this.cachedStats.weaponTint.g = weapon.tint.g;
+      this.cachedStats.weaponTint.b = weapon.tint.b;
+      this.cachedWeaponId = this.equippedWeaponId;
+      this.cachedArmorId = this.equippedArmorId;
+    }
+    return this.cachedStats;
   }
 }

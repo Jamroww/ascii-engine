@@ -352,6 +352,20 @@ const SPIRE_VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
+    // Fast clip-space frustum cull per tree anchor so off-screen spires skip all trig/sway/raster work.
+    vec4 treeClip = projectionMatrix * viewMatrix * vec4(aTreeOrigin.x, aTreeOrigin.y + 3.0, aTreeOrigin.z, 1.0);
+    if (abs(treeClip.x) > treeClip.w * 1.28 || abs(treeClip.y) > treeClip.w * 1.42) {
+      vUv = vec2(0.0);
+      vHeightNorm = 0.0;
+      vRadialNorm = 0.0;
+      vGlyphIdx = 0.0;
+      vShadeVar = 1.0;
+      vOutwardDir = vec3(0.0, 1.0, 0.0);
+      vWorldPos = vec3(0.0);
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
     vUv = uv;
     vHeightNorm = aLayerInfo.x;
     vRadialNorm = aLayerInfo.y;

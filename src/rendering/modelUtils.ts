@@ -10,7 +10,9 @@ export function disposeModelTree(object: THREE.Object3D): void {
   untrackV2Materials(object);
   object.traverse((node) => {
     if (node instanceof THREE.Mesh) {
-      node.geometry.dispose();
+      if (node.userData.sharedGeometry !== true) {
+        node.geometry.dispose();
+      }
       const materials = Array.isArray(node.material) ? node.material : [node.material];
       for (const material of materials) material.dispose();
     }

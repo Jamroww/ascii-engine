@@ -111,8 +111,8 @@ const FOG_FRAGMENT_SHADER = /* glsl */ `
     );
   }
   float fFbm(vec2 p) {
-    float v = 0.0, a = 0.5;
-    for (int i = 0; i < 4; i++) {
+    float v = 0.0, a = 0.54;
+    for (int i = 0; i < 3; i++) {
       v += a * fNoise(p);
       p *= 2.03;
       a *= 0.5;

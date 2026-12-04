@@ -126,6 +126,33 @@ export class Hud {
   private flashTimer: number | null = null;
   private inventoryHandler: (() => void) | null = null;
 
+  // Dirty-check caches to eliminate 60 Hz DOM layout/style thrashing when values haven't changed.
+  private lastHealthStep = -1;
+  private lastStaminaStep = -1;
+  private lastCorruptionStep = -1;
+  private lastVirtueStep = -1;
+  private lastBossStep = -1;
+  private lastHealthPct = -1;
+  private lastStaminaVal = -1;
+  private lastCorruptionVal = -1;
+  private lastVirtueVal = -1;
+  private lastHealthLow = false;
+  private lastStaminaLow = false;
+  private lastDashUnlocked: boolean | null = null;
+  private lastBurstUnlocked: boolean | null = null;
+  private lastDashSweep = -1;
+  private lastDashState = '';
+  private lastBurstSweep = -1;
+  private lastBurstState = '';
+  private lastParrySweep = -1;
+  private lastParryState = '';
+  private lastFlaskText = '';
+  private lastFlaskEmpty: boolean | null = null;
+  private lastBossVisible: boolean | null = null;
+  private lastBossName = '';
+  private lastBossSub = '';
+  private lastInteractText: string | null = null;
+
   constructor(container: HTMLElement) {
     this.element = document.createElement('div');
     this.element.className = 'hud';
@@ -299,43 +326,102 @@ export class Hud {
   }
 
   public update(state: HudState): void {
-    this.setBar(this.healthFill, state.health / state.maxHealth);
-    this.setBar(this.staminaFill, state.stamina / state.maxStamina);
-    this.setBar(this.corruptionFill, state.corruption);
-    this.setBar(this.virtueFill, state.virtue);
+    const healthFrac = state.maxHealth > 0 ? state.health / state.maxHealth : 0;
+    const staminaFrac = state.maxStamina > 0 ? state.stamina / state.maxStamina : 0;
 
-    this.healthValue.textContent = `${Math.round((state.health / state.maxHealth) * 100)}%`;
-    this.staminaValue.textContent = `${Math.round(state.stamina)}`;
-    this.corruptionValue.textContent = `${Math.round(state.corruption * 100)}`;
-    this.virtueValue.textContent = `${Math.round(state.virtue * 100)}`;
+    const hStep = this.quantizeBarStep(healthFrac);
+    if (hStep !== this.lastHealthStep) {
+      this.lastHealthStep = hStep;
+      this.healthFill.style.width = `${(hStep / BAR_SEGMENTS) * 100}%`;
+    }
+    const sStep = this.quantizeBarStep(staminaFrac);
+    if (sStep !== this.lastStaminaStep) {
+      this.lastStaminaStep = sStep;
+      this.staminaFill.style.width = `${(sStep / BAR_SEGMENTS) * 100}%`;
+    }
+    const cStep = this.quantizeBarStep(state.corruption);
+    if (cStep !== this.lastCorruptionStep) {
+      this.lastCorruptionStep = cStep;
+      this.corruptionFill.style.width = `${(cStep / BAR_SEGMENTS) * 100}%`;
+    }
+    const vStep = this.quantizeBarStep(state.virtue);
+    if (vStep !== this.lastVirtueStep) {
+      this.lastVirtueStep = vStep;
+      this.virtueFill.style.width = `${(vStep / BAR_SEGMENTS) * 100}%`;
+    }
 
-    this.healthFill.classList.toggle('is-low', state.health / state.maxHealth < 0.3);
-    this.staminaFill.classList.toggle('is-low', state.stamina / state.maxStamina < 0.2);
+    const hPct = Math.round(healthFrac * 100);
+    if (hPct !== this.lastHealthPct) {
+      this.lastHealthPct = hPct;
+      this.healthValue.textContent = `${hPct}%`;
+    }
+    const sVal = Math.round(state.stamina);
+    if (sVal !== this.lastStaminaVal) {
+      this.lastStaminaVal = sVal;
+      this.staminaValue.textContent = `${sVal}`;
+    }
+    const cVal = Math.round(state.corruption * 100);
+    if (cVal !== this.lastCorruptionVal) {
+      this.lastCorruptionVal = cVal;
+      this.corruptionValue.textContent = `${cVal}`;
+    }
+    const vVal = Math.round(state.virtue * 100);
+    if (vVal !== this.lastVirtueVal) {
+      this.lastVirtueVal = vVal;
+      this.virtueValue.textContent = `${vVal}`;
+    }
+
+    const hLow = healthFrac < 0.3;
+    if (hLow !== this.lastHealthLow) {
+      this.lastHealthLow = hLow;
+      this.healthFill.classList.toggle('is-low', hLow);
+    }
+    const sLow = staminaFrac < 0.2;
+    if (sLow !== this.lastStaminaLow) {
+      this.lastStaminaLow = sLow;
+      this.staminaFill.classList.toggle('is-low', sLow);
+    }
 
     // Dash plate: name switches to Blight Dash once unlocked.
-    this.dashName.textContent = state.dashUnlocked ? 'Blight Dash' : 'Dash';
-    this.dashBadge.classList.toggle('is-unlocked', state.dashUnlocked);
-    this.updateBadge(
-      this.dashBadge,
-      this.dashSweep,
-      this.dashState,
-      state.dashReady,
-      state.dashCooldownFraction,
-      state.dashCooldownSeconds
-    );
+    if (state.dashUnlocked !== this.lastDashUnlocked) {
+      this.lastDashUnlocked = state.dashUnlocked;
+      this.dashName.textContent = state.dashUnlocked ? 'Blight Dash' : 'Dash';
+      this.dashBadge.classList.toggle('is-unlocked', state.dashUnlocked);
+    }
+    const dashSweepPct = Math.round(Math.max(0, Math.min(1, state.dashCooldownFraction)) * 100);
+    const dashLabel = state.dashReady ? 'RDY' : `${state.dashCooldownSeconds.toFixed(1)}s`;
+    if (dashSweepPct !== this.lastDashSweep) {
+      this.lastDashSweep = dashSweepPct;
+      this.dashSweep.style.width = `${dashSweepPct}%`;
+    }
+    if (dashLabel !== this.lastDashState) {
+      this.lastDashState = dashLabel;
+      this.dashState.textContent = dashLabel;
+      this.dashBadge.classList.toggle('is-on-cooldown', !state.dashReady);
+      this.dashState.classList.toggle('is-ready', state.dashReady);
+    }
 
     // Radiant Burst plate: dimmed until virtue unlocks it.
-    this.burstBadge.classList.toggle('is-unlocked', state.radiantUnlocked);
+    if (state.radiantUnlocked !== this.lastBurstUnlocked) {
+      this.lastBurstUnlocked = state.radiantUnlocked;
+      this.burstBadge.classList.toggle('is-unlocked', state.radiantUnlocked);
+    }
     if (state.radiantUnlocked) {
-      this.updateBadge(
-        this.burstBadge,
-        this.burstSweep,
-        this.burstState,
-        state.radiantReady,
-        state.radiantCooldownFraction,
-        state.radiantCooldownSeconds
-      );
-    } else {
+      const burstSweepPct = Math.round(Math.max(0, Math.min(1, state.radiantCooldownFraction)) * 100);
+      const burstLabel = state.radiantReady ? 'RDY' : `${state.radiantCooldownSeconds.toFixed(1)}s`;
+      if (burstSweepPct !== this.lastBurstSweep) {
+        this.lastBurstSweep = burstSweepPct;
+        this.burstSweep.style.width = `${burstSweepPct}%`;
+      }
+      if (burstLabel !== this.lastBurstState) {
+        this.lastBurstState = burstLabel;
+        this.burstState.textContent = burstLabel;
+        this.burstBadge.classList.toggle('is-on-cooldown', !state.radiantReady);
+        this.burstState.classList.toggle('is-ready', state.radiantReady);
+      }
+    } else if (this.lastBurstState !== 'LOCKED') {
+      this.lastBurstSweep = 0;
+      this.lastBurstState = 'LOCKED';
       this.burstSweep.style.width = '0%';
       this.burstBadge.classList.remove('is-on-cooldown');
       this.burstState.textContent = 'LOCKED';
@@ -343,25 +429,51 @@ export class Hud {
     }
 
     // Parry plate: always unlocked, gated only by its cooldown.
-    this.updateBadge(
-      this.parryBadge,
-      this.parrySweep,
-      this.parryState,
-      state.parryReady,
-      state.parryCooldownFraction,
-      state.parryCooldownSeconds
-    );
+    const parrySweepPct = Math.round(Math.max(0, Math.min(1, state.parryCooldownFraction)) * 100);
+    const parryLabel = state.parryReady ? 'RDY' : `${state.parryCooldownSeconds.toFixed(1)}s`;
+    if (parrySweepPct !== this.lastParrySweep) {
+      this.lastParrySweep = parrySweepPct;
+      this.parrySweep.style.width = `${parrySweepPct}%`;
+    }
+    if (parryLabel !== this.lastParryState) {
+      this.lastParryState = parryLabel;
+      this.parryState.textContent = parryLabel;
+      this.parryBadge.classList.toggle('is-on-cooldown', !state.parryReady);
+      this.parryState.classList.toggle('is-ready', state.parryReady);
+    }
 
     // Flask plate: shows remaining charges, dimmed when empty.
     const flaskEmpty = state.flaskCharges <= 0;
-    this.flaskState.textContent = `${state.flaskCharges}/${state.flaskMax}`;
-    this.flaskBadge.classList.toggle('is-empty', flaskEmpty);
+    const flaskText = `${state.flaskCharges}/${state.flaskMax}`;
+    if (flaskText !== this.lastFlaskText) {
+      this.lastFlaskText = flaskText;
+      this.flaskState.textContent = flaskText;
+    }
+    if (flaskEmpty !== this.lastFlaskEmpty) {
+      this.lastFlaskEmpty = flaskEmpty;
+      this.flaskBadge.classList.toggle('is-empty', flaskEmpty);
+    }
 
     // Boss bar (top-center, Doom-styled monochrome).
-    this.bossBar.hidden = !state.bossVisible;
-    this.bossName.textContent = state.bossName;
-    this.bossSub.textContent = state.bossSubtitle;
-    this.setBar(this.bossFill, state.bossHpFraction);
+    if (state.bossVisible !== this.lastBossVisible) {
+      this.lastBossVisible = state.bossVisible;
+      this.bossBar.hidden = !state.bossVisible;
+    }
+    if (state.bossVisible) {
+      if (state.bossName !== this.lastBossName) {
+        this.lastBossName = state.bossName;
+        this.bossName.textContent = state.bossName;
+      }
+      if (state.bossSubtitle !== this.lastBossSub) {
+        this.lastBossSub = state.bossSubtitle;
+        this.bossSub.textContent = state.bossSubtitle;
+      }
+      const bStep = this.quantizeBarStep(state.bossHpFraction);
+      if (bStep !== this.lastBossStep) {
+        this.lastBossStep = bStep;
+        this.bossFill.style.width = `${(bStep / BAR_SEGMENTS) * 100}%`;
+      }
+    }
   }
 
   /** Show a transient banner near the top of the screen. */
@@ -377,6 +489,8 @@ export class Hud {
 
   /** Bottom-center contextual prompt; pass null to hide it. */
   public setInteractPrompt(text: string | null): void {
+    if (text === this.lastInteractText) return;
+    this.lastInteractText = text;
     if (text) {
       this.interactEl.textContent = text;
       this.interactEl.hidden = false;
@@ -386,12 +500,15 @@ export class Hud {
   }
 
   public drawPortrait(pixels: Uint8Array): void {
-    // gl.readPixels is bottom-up; the 2D canvas is top-down, so flip rows.
+    // gl.readPixels is bottom-up; flip rows in-place with zero subarray allocations.
     const rowBytes = PORTRAIT_SIZE * 4;
     const data = this.portraitImage.data;
     for (let y = 0; y < PORTRAIT_SIZE; y++) {
-      const src = (PORTRAIT_SIZE - 1 - y) * rowBytes;
-      data.set(pixels.subarray(src, src + rowBytes), y * rowBytes);
+      const srcBase = (PORTRAIT_SIZE - 1 - y) * rowBytes;
+      const dstBase = y * rowBytes;
+      for (let i = 0; i < rowBytes; i++) {
+        data[dstBase + i] = pixels[srcBase + i];
+      }
     }
     this.portraitCtx.putImageData(this.portraitImage, 0, 0);
   }
@@ -402,29 +519,8 @@ export class Hud {
     this.element.remove();
   }
 
-  private setBar(fill: HTMLDivElement, fraction: number): void {
+  private quantizeBarStep(fraction: number): number {
     const clamped = Math.max(0, Math.min(1, fraction));
-    // Quantize to discrete segments so bars read as chunky stepped pixel blocks.
-    const stepped = Math.round(clamped * BAR_SEGMENTS) / BAR_SEGMENTS;
-    fill.style.width = `${stepped * 100}%`;
-  }
-
-  private updateBadge(
-    badge: HTMLDivElement,
-    sweep: HTMLDivElement,
-    stateEl: HTMLSpanElement,
-    ready: boolean,
-    fraction: number,
-    seconds: number
-  ): void {
-    sweep.style.width = `${Math.max(0, Math.min(1, fraction)) * 100}%`;
-    badge.classList.toggle('is-on-cooldown', !ready);
-    if (ready) {
-      stateEl.textContent = 'RDY';
-      stateEl.classList.add('is-ready');
-    } else {
-      stateEl.textContent = `${seconds.toFixed(1)}s`;
-      stateEl.classList.remove('is-ready');
-    }
+    return Math.round(clamped * BAR_SEGMENTS);
   }
 }

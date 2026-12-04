@@ -181,13 +181,9 @@ const VORONOI_WIND_GLSL = /* glsl */ `
   }
 
   float gFbm(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 3; i++) {
-      v += a * gNoise(p);
-      p = p * 2.02 + vec2(13.7, 7.3);
-      a *= 0.5;
-    }
+    float v = 0.65 * gNoise(p);
+    p = p * 2.02 + vec2(13.7, 7.3);
+    v += 0.35 * gNoise(p);
     return v;
   }
 

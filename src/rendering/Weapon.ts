@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { createIronSwordModel, createLanternBladeModel, type WeaponAssetId } from './Weapons';
+import { createMoonlitOdachiModel } from './ArticulatedRig';
+import { createLanternBladeModel, type WeaponAssetId } from './Weapons';
 import { disposeModelTree, setCastShadow } from './modelUtils';
 
 const SWING_DURATION = 0.22;
@@ -36,8 +37,8 @@ export class Weapon {
 
   constructor(handPivot: THREE.Group) {
     this.handPivot = handPivot;
-    this.swordModel = createIronSwordModel();
-    // Lay the blade flat so its +Y "up" points forward (+Z) at hand height.
+    this.swordModel = createMoonlitOdachiModel();
+    // Lay the blade flat so its +Y "up" points forward (+Z) inside the flipped weaponMount.
     this.swordModel.rotation.x = -Math.PI / 2;
     setCastShadow(this.swordModel, true);
     this.handPivot.add(this.swordModel);
@@ -78,15 +79,16 @@ export class Weapon {
     if (this.parrying) {
       this.parryT += dt;
       const p = Math.min(1, this.parryT / PARRY_VISUAL_DURATION);
-      const sweep = -0.85 + 1.7 * (p < 0.5 ? p * 2 : 2 - p * 2);
-      this.handPivot.rotation.y = sweep;
-      const glint = p < 0.3 ? 1 - p / 0.3 : 0;
+      // ArticulatedRig drives the full diagonal chest guard; keep a subtle wrist snap + white glint.
+      this.handPivot.rotation.y = Math.sin(p * Math.PI) * 0.22;
+      const glint = p < 0.35 ? 1 - p / 0.35 : 0;
       for (const ref of this.swordMatRefs) {
         ref.mat.emissive.setRGB(1, 1, 1);
         ref.mat.emissiveIntensity = glint * 3.2;
       }
       if (p >= 1) {
         this.parrying = false;
+        this.handPivot.rotation.y = 0;
         for (const ref of this.swordMatRefs) {
           ref.mat.emissive.copy(ref.baseEmissive);
           ref.mat.emissiveIntensity = ref.baseIntensity;
@@ -95,23 +97,26 @@ export class Weapon {
     } else if (this.swinging) {
       this.swingT += dt;
       const p = Math.min(1, this.swingT / SWING_DURATION);
-      const ease = p * (2 - p); // ease-out
-      const sweep = -1.2 + 2.4 * ease;
-      this.handPivot.rotation.y = sweep;
-      if (p >= 1) this.swinging = false;
+      // Subtle complementary wrist flick layered on top of ArticulatedRig's full-body slash arc.
+      const wrist = p < 0.25 ? -0.28 * (p / 0.25) : -0.28 + 0.68 * Math.min(1, (p - 0.25) / 0.45);
+      this.handPivot.rotation.y = wrist;
+      if (p >= 1) {
+        this.swinging = false;
+        this.handPivot.rotation.y = 0;
+      }
     } else {
       this.handPivot.rotation.y = 0;
     }
   }
 
-  /** Swap between the iron sword and the lantern blade models. */
+  /** Swap between the moonlit odachi and the lantern blade models. */
   public setWeaponAsset(assetId: WeaponAssetId): void {
     if (assetId === this.equippedAssetId) return;
     this.equippedAssetId = assetId;
     this.handPivot.remove(this.swordModel);
     disposeModelTree(this.swordModel);
     this.swordModel =
-      assetId === 'weapon_lantern_blade' ? createLanternBladeModel() : createIronSwordModel();
+      assetId === 'weapon_lantern_blade' ? createLanternBladeModel() : createMoonlitOdachiModel();
     this.swordModel.rotation.x = -Math.PI / 2;
     setCastShadow(this.swordModel, true);
     this.handPivot.add(this.swordModel);
@@ -144,6 +149,16 @@ export class Weapon {
   /** True while a swing is in flight. */
   public get isSwinging(): boolean {
     return this.swinging;
+  }
+
+  /** Normalized 0..1 progress through the active slash (0 when idle). */
+  public get swingProgress(): number {
+    return this.swinging ? Math.min(1, this.swingT / SWING_DURATION) : 0;
+  }
+
+  /** Normalized 0..1 progress through the active parry visual guard (0 when idle). */
+  public get parryProgress(): number {
+    return this.parrying ? Math.min(1, this.parryT / PARRY_VISUAL_DURATION) : 0;
   }
 
   /** Increments once per new swing so the combat system can dedupe hits. */

@@ -1071,7 +1071,6 @@ export class AsciiPostProcess {
     playerY = 0,
   ): void {
     const u = this.compositeMaterial.uniforms;
-    worldCamera.updateMatrixWorld(true);
 
     // Always update orthographic screen->ground XZ affine basis for the static 8px mist mask.
     this.intersectGroundXZ(worldCamera, 0, 0, this.groundOriginScratch);
@@ -1245,6 +1244,7 @@ export class AsciiPostProcess {
       }
     }
 
+    this.collectActiveSkipDepthMeshes();
     this.sceneCacheValid = true;
   }
 
@@ -1409,7 +1409,6 @@ export class AsciiPostProcess {
     // ------------------------------------------------------------------
     // 2. WORLD SOLID MASK -> worldMaskRT (skipping see-through canopy)
     // ------------------------------------------------------------------
-    this.collectActiveSkipDepthMeshes();
     for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
       this.activeSkipDepthMeshes[i].visible = false;
     }
@@ -1615,7 +1614,7 @@ export class AsciiPostProcess {
     renderer.setRenderTarget(this.atmoRT);
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
-    if (atmoScene) {
+    if (atmoScene && this.config.fogOpacity > 0.005) {
       for (let i = 0; i < characterObjects.length; i++) characterObjects[i].visible = false;
       for (let i = 0; i < this.activeSkipDepthMeshes.length; i++) {
         this.activeSkipDepthMeshes[i].visible = false;
@@ -1658,8 +1657,7 @@ export class AsciiPostProcess {
       if (overlayScene) renderer.render(overlayScene, worldCamera);
     }
 
-    // Restore scene visibility & state cleanly before bloom passes.
-    this.activeSkipDepthMeshes.length = 0;
+    // Restore scene visibility & state cleanly before bloom passes (keep cached skip-depth list intact).
     if (groundObject) groundObject.visible = prevGroundVisible;
     if (waterObject) waterObject.visible = prevWaterVisible;
     for (let i = 0; i < characterObjects.length; i++) {

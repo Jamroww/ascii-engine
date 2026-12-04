@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { TerrainGrid } from '../core/TerrainGrid';
 import type {
   GeneratedLevel1World,
@@ -183,6 +184,8 @@ interface RuinBuildCtx {
   root: THREE.Group;
   terrain: TerrainGrid;
   geometries: THREE.BufferGeometry[];
+  /** Per-material world-space geometry buckets merged into 1 draw call per material. */
+  mergedBuckets: Map<THREE.Material, THREE.BufferGeometry[]>;
   colliders: Array<{ x: number; y: number; radius: number }>;
   grassExclusions: Array<{ x: number; y: number; radius: number }>;
   grassDarkSpots: Array<{ x: number; y: number; radius: number; strength: number }>;
@@ -193,6 +196,12 @@ interface RuinBuildCtx {
   timberMat: THREE.MeshStandardMaterial;
   rubbleRockGeo: THREE.BufferGeometry;
 }
+
+const mergePosScratch = new THREE.Vector3();
+const mergeQuatScratch = new THREE.Quaternion();
+const mergeEulerScratch = new THREE.Euler();
+const mergeScaleScratch = new THREE.Vector3();
+const mergeMatScratch = new THREE.Matrix4();
 
 function trackGeo<T extends THREE.BufferGeometry>(ctx: RuinBuildCtx, geo: T): T {
   ctx.geometries.push(geo);
@@ -212,16 +221,29 @@ function addSeatedMesh(
   scaleX = 1,
   scaleY = 1,
   scaleZ = 1,
-): THREE.Mesh {
+): void {
   const baseH = ctx.terrain.getHeightAt(worldX, worldY) - 0.2;
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.set(worldX, baseH + yOffset, -worldY);
-  mesh.rotation.set(rotX, rotY, rotZ);
-  mesh.scale.set(scaleX, scaleY, scaleZ);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  ctx.root.add(mesh);
-  return mesh;
+  const baked = geo.index ? geo.toNonIndexed() : geo.clone();
+  mergePosScratch.set(worldX, baseH + yOffset, -worldY);
+  mergeEulerScratch.set(rotX, rotY, rotZ);
+  mergeQuatScratch.setFromEuler(mergeEulerScratch);
+  mergeScaleScratch.set(scaleX, scaleY, scaleZ);
+  mergeMatScratch.compose(mergePosScratch, mergeQuatScratch, mergeScaleScratch);
+  baked.applyMatrix4(mergeMatScratch);
+
+  // Strip extra attributes and ensure position/normal/uv match for clean mergeGeometries.
+  if (!baked.attributes.normal) baked.computeVertexNormals();
+  if (!baked.attributes.uv) {
+    const count = baked.attributes.position.count;
+    baked.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+
+  let bucket = ctx.mergedBuckets.get(mat);
+  if (!bucket) {
+    bucket = [];
+    ctx.mergedBuckets.set(mat, bucket);
+  }
+  bucket.push(baked);
 }
 
 /** Scatter a tight spilled rubble pile around a broken wall end or collapsed corner. */
@@ -746,6 +768,7 @@ export function buildLevel1ProceduralStructures(
     root,
     terrain,
     geometries: [...rockGeos],
+    mergedBuckets: new Map(),
     colliders: [],
     grassExclusions: [],
     grassDarkSpots: [],
@@ -784,6 +807,22 @@ export function buildLevel1ProceduralStructures(
 
   // 3. Trailside broken stone columns & half-buried fallen pillars.
   buildRoadPillars(ctx, world.roadPillars);
+
+  // 4. Merge all static ruin & road-pillar pieces by material into <= 5 batched draw calls
+  //    (eliminates ~150+ individual meshes across 9 render passes per frame).
+  for (const [mat, bucket] of ctx.mergedBuckets.entries()) {
+    if (bucket.length === 0) continue;
+    const merged = mergeGeometries(bucket, false);
+    for (let i = 0; i < bucket.length; i++) bucket[i].dispose();
+    if (!merged) continue;
+    merged.computeBoundingSphere();
+    ctx.geometries.push(merged);
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    root.add(mesh);
+  }
+  ctx.mergedBuckets.clear();
 
   const dispose = (): void => {
     untrackV2Materials(root);

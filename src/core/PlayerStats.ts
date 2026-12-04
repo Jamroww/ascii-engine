@@ -1,5 +1,7 @@
 /** Brief window after taking a hit during which further damage is ignored. */
 const INVULN_DURATION = 0.6;
+/** Visual hit-recoil stagger duration fed to the articulated character rig. */
+const STAGGER_VISUAL_DURATION = 0.28;
 
 // Dash tuning.
 const DASH_DURATION = 0.16;
@@ -35,6 +37,7 @@ export class PlayerStats {
   corruption = 0;
 
   private invulnTimer = 0;
+  private staggerTimer = 0;
   private dashTimer = 0;
   private dashCooldown = 0;
   private dashActive = false;
@@ -105,6 +108,18 @@ export class PlayerStats {
     return this.dashActive;
   }
 
+  /** Normalized 0..1 progress through the active dash (0 when not dashing). */
+  get dashProgress(): number {
+    return this.dashActive ? Math.min(1, Math.max(0, 1 - this.dashTimer / DASH_DURATION)) : 0;
+  }
+
+  /** Normalized 0..1 progress through brief hit-recoil stagger (0 when not staggered). */
+  get staggerProgress(): number {
+    return this.staggerTimer > 0
+      ? Math.min(1, Math.max(0, 1 - this.staggerTimer / STAGGER_VISUAL_DURATION))
+      : 0;
+  }
+
   /** Blight Dash is active whenever corruption crosses its unlock threshold. */
   get isBlightDash(): boolean {
     return this.corruption >= BLIGHT_DASH_CORRUPTION;
@@ -144,6 +159,7 @@ export class PlayerStats {
     const mitigated = amount * (1 - this.damageReduction);
     this.health = Math.max(0, this.health - mitigated);
     this.invulnTimer = INVULN_DURATION;
+    this.staggerTimer = STAGGER_VISUAL_DURATION;
     return true;
   }
 
@@ -199,6 +215,7 @@ export class PlayerStats {
     this.stamina = this.maxStamina;
     this.potions = this.maxPotions;
     this.invulnTimer = 0;
+    this.staggerTimer = 0;
     this.dashTimer = 0;
     this.dashCooldown = 0;
     this.dashActive = false;
@@ -209,6 +226,7 @@ export class PlayerStats {
    */
   update(dt: number, wantSprint: boolean, moving: boolean, wading: boolean): boolean {
     this.invulnTimer = Math.max(0, this.invulnTimer - dt);
+    this.staggerTimer = Math.max(0, this.staggerTimer - dt);
 
     const sprinting = wantSprint && moving && !this.dashActive;
 

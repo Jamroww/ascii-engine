@@ -38,6 +38,8 @@ export class EnemyLayer implements IRenderLayer {
   private readonly manager: EnemyManager;
   private terrain: TerrainGrid | null = null;
   private readonly entries = new Map<string, EnemyModelEntry>();
+  private readonly seenIds = new Set<string>();
+  private readonly staleIds: string[] = [];
 
   private readonly projectileGeometry = new THREE.SphereGeometry(0.32, 8, 6);
   private readonly projectileMeshes: THREE.Mesh[] = [];
@@ -99,9 +101,11 @@ export class EnemyLayer implements IRenderLayer {
 
   private updateEnemies(ctx: FrameContext): void {
     const enemies = this.manager.getEnemies();
-    const seen = new Set<string>();
+    const seen = this.seenIds;
+    seen.clear();
 
-    for (const enemy of enemies) {
+    for (let i = 0; i < enemies.length; i++) {
+      const enemy = enemies[i];
       seen.add(enemy.id);
       let entry = this.entries.get(enemy.id);
       if (!entry) {
@@ -115,11 +119,13 @@ export class EnemyLayer implements IRenderLayer {
       this.applyEnemy(entry, enemy, ctx);
     }
 
-    const stale: string[] = [];
+    const stale = this.staleIds;
+    stale.length = 0;
     for (const id of this.entries.keys()) {
       if (!seen.has(id)) stale.push(id);
     }
-    for (const id of stale) {
+    for (let i = 0; i < stale.length; i++) {
+      const id = stale[i];
       const entry = this.entries.get(id);
       if (entry) this.disposeEntry(entry);
       this.entries.delete(id);

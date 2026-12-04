@@ -62,6 +62,7 @@ export class WorldModelsLayer implements IRenderLayer {
   public readonly object3D = new THREE.Group();
 
   private entries: WorldModelEntry[] = [];
+  private readonly npcModelsCache: THREE.Object3D[] = [];
   private proceduralBuild: ProceduralWorldBuildResult | null = null;
   private highlightId: string | null = null;
   private structureTintHex: string | null = null;
@@ -69,6 +70,11 @@ export class WorldModelsLayer implements IRenderLayer {
   private readonly pool: THREE.PointLight[] = [];
   private readonly poolIntensity: number[] = [];
   private readonly poolOwners: Array<LightSource | null> = [];
+  // Pre-allocated top-POOL_SIZE light selection buffers (zero per-frame allocations).
+  private readonly topSources: Array<LightSource | null> = Array.from({ length: POOL_SIZE }, () => null);
+  private readonly topFactors = new Float64Array(POOL_SIZE);
+  private readonly topDistSq = new Float64Array(POOL_SIZE);
+  private readonly topClaimed = new Uint8Array(POOL_SIZE);
 
   constructor(
     placements: WorldModelPlacement[],
@@ -112,10 +118,14 @@ export class WorldModelsLayer implements IRenderLayer {
       this.object3D.add(this.pool[i]);
     }
 
+    this.npcModelsCache.length = 0;
     for (const placement of placements) {
       const entry = this.buildEntry(placement);
       this.entries.push(entry);
       this.object3D.add(entry.model);
+      if (placement.kind === 'npc') {
+        this.npcModelsCache.push(entry.model);
+      }
     }
 
     if (proceduralWorld && terrain) {
@@ -189,9 +199,9 @@ export class WorldModelsLayer implements IRenderLayer {
     this.highlightId = entityId;
   }
 
-  /** NPC model roots (isolated as characters by the ASCII post-process). */
-  public getNpcModels(): THREE.Object3D[] {
-    return this.entries.filter((e) => e.placement.kind === 'npc').map((e) => e.model);
+  /** NPC model roots (cached, zero per-frame allocations). */
+  public getNpcModels(): readonly THREE.Object3D[] {
+    return this.npcModelsCache;
   }
 
   /**
@@ -210,13 +220,17 @@ export class WorldModelsLayer implements IRenderLayer {
     const py = ctx.playerPos.y;
     const dt = ctx.dt > 0 ? ctx.dt : 1 / 60;
 
-    const candidates: Array<{
-      source: LightSource;
-      factor: number;
-      distSq: number;
-    }> = [];
+    // Zero-allocation insertion of the closest POOL_SIZE emissive light sources.
+    let topCount = 0;
+    const topSources = this.topSources;
+    const topFactors = this.topFactors;
+    const topDistSq = this.topDistSq;
 
-    for (const entry of this.entries) {
+    for (let eIdx = 0; eIdx < this.entries.length; eIdx++) {
+      const entry = this.entries[eIdx];
+      const sources = entry.sources;
+      if (sources.length === 0) continue;
+
       const p = entry.placement;
       let factor = 1;
       if (p.kind === 'node' && !entry.absorbed) {
@@ -228,63 +242,108 @@ export class WorldModelsLayer implements IRenderLayer {
       }
       if (this.highlightId === p.id) factor *= 1.6;
 
-      for (const source of entry.sources) {
+      for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+        const source = sources[sIdx];
         const dx = source.x - px;
         const dy = source.y - py;
-        candidates.push({ source, factor, distSq: dx * dx + dy * dy });
+        const dSq = dx * dx + dy * dy;
+
+        if (topCount < POOL_SIZE) {
+          let pos = topCount;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = factor;
+          topDistSq[pos] = dSq;
+          topCount++;
+        } else if (dSq < topDistSq[POOL_SIZE - 1]) {
+          let pos = POOL_SIZE - 1;
+          while (pos > 0 && dSq < topDistSq[pos - 1]) {
+            topSources[pos] = topSources[pos - 1];
+            topFactors[pos] = topFactors[pos - 1];
+            topDistSq[pos] = topDistSq[pos - 1];
+            pos--;
+          }
+          topSources[pos] = source;
+          topFactors[pos] = factor;
+          topDistSq[pos] = dSq;
+        }
       }
     }
 
-    candidates.sort((a, b) => a.distSq - b.distSq);
-    const top = candidates.slice(0, POOL_SIZE);
-    const topBySource = new Map<LightSource, { source: LightSource; factor: number }>();
-    for (const c of top) topBySource.set(c.source, c);
+    // Keep persistent slot assignments for sources that remain in the active set.
+    const topClaimed = this.topClaimed;
+    for (let i = 0; i < POOL_SIZE; i++) topClaimed[i] = 0;
 
-    // Keep persistent slot assignments for sources that remain in the active set so
-    // walking past multi-window cottages never teleports PointLights between slots.
-    const assigned = new Set<LightSource>();
     for (let i = 0; i < POOL_SIZE; i++) {
       const owner = this.poolOwners[i];
-      if (owner && topBySource.has(owner)) {
-        assigned.add(owner);
+      if (!owner) continue;
+      let matchIdx = -1;
+      for (let t = 0; t < topCount; t++) {
+        if (topSources[t] === owner) {
+          matchIdx = t;
+          break;
+        }
+      }
+      if (matchIdx >= 0) {
+        topClaimed[matchIdx] = 1;
       } else {
         this.poolOwners[i] = null;
       }
     }
 
-    const unassigned = top.filter((c) => !assigned.has(c.source));
-    let nextUnassigned = 0;
+    let nextUnclaimed = 0;
     const fadeK = 1 - Math.exp(-8 * dt);
 
     for (let i = 0; i < POOL_SIZE; i++) {
       const light = this.pool[i];
       let owner = this.poolOwners[i];
-      if (!owner && nextUnassigned < unassigned.length) {
-        owner = unassigned[nextUnassigned++].source;
-        this.poolOwners[i] = owner;
-        // Start newly claimed slots smoothly from zero so they fade in without popping.
-        this.poolIntensity[i] = 0;
+      let topIdx = -1;
+
+      if (owner) {
+        for (let t = 0; t < topCount; t++) {
+          if (topSources[t] === owner) {
+            topIdx = t;
+            break;
+          }
+        }
+      } else {
+        while (nextUnclaimed < topCount && topClaimed[nextUnclaimed] === 1) {
+          nextUnclaimed++;
+        }
+        if (nextUnclaimed < topCount) {
+          topIdx = nextUnclaimed;
+          topClaimed[topIdx] = 1;
+          owner = topSources[topIdx];
+          this.poolOwners[i] = owner;
+          this.poolIntensity[i] = 0;
+          if (owner) {
+            light.color.copy(owner.color);
+            light.distance = owner.distance;
+            light.position.set(owner.x, owner.h, -owner.y);
+          }
+        }
+      }
+
+      const target = topIdx >= 0 && owner ? owner.intensity * topFactors[topIdx] : 0;
+      this.poolIntensity[i] += (target - this.poolIntensity[i]) * fadeK;
+
+      if (topIdx >= 0 && owner) {
         light.color.copy(owner.color);
         light.distance = owner.distance;
         light.position.set(owner.x, owner.h, -owner.y);
-      }
-
-      const active = owner ? topBySource.get(owner) : undefined;
-      const target = active ? active.source.intensity * active.factor : 0;
-      this.poolIntensity[i] += (target - this.poolIntensity[i]) * fadeK;
-
-      if (active) {
-        const s = active.source;
-        light.color.copy(s.color);
-        light.distance = s.distance;
-        light.position.set(s.x, s.h, -s.y);
       }
 
       light.intensity = this.poolIntensity[i];
     }
 
     // Gentle wind sway for models exposing a `swayGroup` (the great tree).
-    for (const entry of this.entries) {
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
       const sway = entry.model.userData.swayGroup as THREE.Group | undefined;
       if (!sway) continue;
       const amp = (entry.model.userData.swayAmp as number | undefined) ?? 0.03;

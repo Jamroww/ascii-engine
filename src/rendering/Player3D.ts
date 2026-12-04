@@ -1,48 +1,40 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { createDarkSteelMaterial } from './Characters';
 import {
-  createPlayerTravelerModel,
-  createDarkSteelMaterial,
-  type PlayerRig,
-} from './Characters';
-import { disposeModelTree, setCastShadow } from './modelUtils';
+  createArticulatedRig,
+  PLAYER_TRAVELER_RIG_STYLE,
+  type ArticulatedRig,
+  type RigAnimationParams,
+  type RigAnimationState,
+} from './ArticulatedRig';
+import { disposeModelTree } from './modelUtils';
 import { applyV2SurfacePatch } from './ProceduralNormals';
 
 const PORTRAIT_SIZE = 64;
 
-// Procedural locomotion tuning (radians / seconds at full input).
-const WALK_RATE = 8.5;
-const SPRINT_RATE = 13.0;
-const LEG_SWING_AMPLITUDE = 0.68;
-const ARM_SWING_AMPLITUDE = 0.5;
-const KNEE_BEND_AMPLITUDE = 0.95;
-const ELBOW_BEND_AMPLITUDE = 0.32;
-const TORSO_COUNTER_AMPLITUDE = 0.14;
-const HIPS_COUNTER_AMPLITUDE = 0.1;
-
 /**
- * Places the procedural 3D traveler directly in the world scene at
- * `(playerX, 0, -playerY)`, faces it toward the mouse aim, and renders a tiny
- * 64x64 upper-body portrait for the HUD from a dedicated offscreen camera.
+ * Places the articulated Wilted Traveler / Moonlit Knight directly in the world
+ * scene at `(worldX, groundY, -worldY)`, drives full-body procedural animation
+ * + 3-segment damped cloak physics with zero per-frame allocations, and renders
+ * a throttled 64x64 upper-body portrait for the HUD.
  *
- * The traveler is an articulated humanoid driven procedurally every frame; if
- * `public/models/player.glb` is present, it is silently swapped in with a
+ * If `public/models/player.glb` is present, it is silently swapped in with a
  * `GLTFLoader` + `AnimationMixer` hook and the procedural rig is hidden.
  */
 export class Player3D {
   public readonly group = new THREE.Group();
-  /** Right-hand pivot the sword attaches to, aliasing the rig's weaponSocket. */
+  /** Right-hand weapon mount the sword attaches to (child of `rig.joints.rightHandSocket`). */
   public readonly handPivot: THREE.Group;
 
-  private readonly model: THREE.Group;
-  private readonly rig: PlayerRig;
-  private readonly portraitModel: THREE.Group;
-  private readonly portraitRig: PlayerRig;
+  private readonly rig: ArticulatedRig;
+  private readonly portraitRig: ArticulatedRig;
   private readonly portraitScene = new THREE.Scene();
   private readonly portraitCamera: THREE.PerspectiveCamera;
   private readonly portraitRT: THREE.WebGLRenderTarget;
   private readonly portraitPixels = new Uint8Array(PORTRAIT_SIZE * PORTRAIT_SIZE * 4);
+  private readonly portraitPrevColor = new THREE.Color();
   private readonly contactShadow: THREE.Mesh;
 
   // Optional GLB hook state.
@@ -57,39 +49,45 @@ export class Player3D {
   private attackTimer = 0;
   private wasSwinging = false;
 
-  // Procedural pose state.
+  // Procedural locomotion & combat state (zero per-frame heap allocations).
   private facingAngle = 0;
   private legsYaw = 0;
-  private walkPhase = 0;
-  private moveBlend = 0;
-  private torsoLean = 0;
-  private capePitch = 0;
-  private elapsed = 0;
+  private smoothedTurnRate = 0;
   private lastPortraitTime = -1;
+  private lastPortraitFacing = Number.NaN;
+  private portraitDirty = true;
   private parrying = false;
 
-  // Base transforms captured at build time so animation layers cleanly on top.
-  private readonly hipsBaseY: number;
-  private readonly torsoBaseRotX: number;
-  private readonly capeBaseRotX: number;
+  // Reusable animation parameter structs (never re-allocated per frame).
+  private readonly animParams: RigAnimationParams = {
+    dt: 1 / 60,
+    speedRatio: 0,
+    turnRate: 0,
+    state: 'idle',
+    stateProgress: 0,
+    legsYawOffset: 0,
+  };
+  private readonly portraitAnimParams: RigAnimationParams = {
+    dt: 1 / 60,
+    speedRatio: 0,
+    turnRate: 0,
+    state: 'idle',
+    stateProgress: 0,
+    legsYawOffset: 0,
+  };
 
   constructor() {
-    this.model = createPlayerTravelerModel();
-    setCastShadow(this.model, true);
-    this.patchCharacterMaterials(this.model);
-    this.rig = this.model.userData.rig as PlayerRig;
-    this.handPivot = this.rig.weaponSocket;
-    this.group.add(this.model);
+    this.rig = createArticulatedRig(PLAYER_TRAVELER_RIG_STYLE);
+    this.handPivot = this.rig.joints.weaponMount;
+    this.group.add(this.rig.root);
 
-    this.hipsBaseY = this.rig.hips.position.y;
-    this.torsoBaseRotX = this.rig.torso.rotation.x;
-    this.capeBaseRotX = this.rig.cape.rotation.x;
-
-    // Dedicated portrait rig: a second traveler instance under its own camera.
-    this.portraitModel = createPlayerTravelerModel();
-    this.patchCharacterMaterials(this.portraitModel);
-    this.portraitRig = this.portraitModel.userData.rig as PlayerRig;
-    this.portraitScene.add(this.portraitModel);
+    // Dedicated HUD portrait rig sharing the exact same cached GPU geometries.
+    this.portraitRig = createArticulatedRig({
+      ...PLAYER_TRAVELER_RIG_STYLE,
+      hasHipLantern: false,
+      attachOdachi: false,
+    });
+    this.portraitScene.add(this.portraitRig.root);
 
     const key = new THREE.DirectionalLight(0xffffff, 3.4);
     key.position.set(-2.5, 4.0, 3.0);
@@ -102,8 +100,8 @@ export class Player3D {
     this.portraitScene.add(new THREE.AmbientLight(0x3a4252, 0.35));
 
     this.portraitCamera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
-    this.portraitCamera.position.set(0, 1.55, 3.1);
-    this.portraitCamera.lookAt(0, 1.2, 0);
+    this.portraitCamera.position.set(0, 1.56, 3.05);
+    this.portraitCamera.lookAt(0, 1.25, 0);
 
     this.portraitRT = new THREE.WebGLRenderTarget(PORTRAIT_SIZE, PORTRAIT_SIZE, {
       minFilter: THREE.LinearFilter,
@@ -111,8 +109,7 @@ export class Player3D {
       format: THREE.RGBAFormat,
     });
 
-    // Dark translucent grounding contact shadow so the dark glossy silhouette
-    // still reads cleanly against light dirt paths, grass and water alike.
+    // Dark translucent grounding contact shadow beneath the traveler's boots.
     const contactGeo = new THREE.CircleGeometry(0.65, 24);
     const contactMat = new THREE.MeshBasicMaterial({
       color: 0x000000,
@@ -126,6 +123,23 @@ export class Player3D {
     this.group.add(this.contactShadow);
 
     this.tryLoadGltf();
+  }
+
+  /** Exposed right-hand socket joint for external VFX / trail hooks. */
+  public get rightHandSocket(): THREE.Group {
+    return this.rig.joints.rightHandSocket;
+  }
+
+  /** Zero-allocation world-space blade base position (follows articulated swing). */
+  public getBladeBaseWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    this.group.updateMatrixWorld(true);
+    return this.rig.joints.bladeBaseAnchor.getWorldPosition(out);
+  }
+
+  /** Zero-allocation world-space blade tip position (follows articulated swing). */
+  public getBladeTipWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    this.group.updateMatrixWorld(true);
+    return this.rig.joints.bladeTipAnchor.getWorldPosition(out);
   }
 
   /** Asynchronously try to swap in `public/models/player.glb` (silent on failure). */
@@ -148,7 +162,7 @@ export class Player3D {
     // Normalize: uniform 1.90-unit height, feet anchored at y = 0.
     const box = new THREE.Box3().setFromObject(scene);
     const height = box.max.y - box.min.y;
-    if (height <= 0.001) return; // Degenerate model: keep the procedural rig.
+    if (height <= 0.001) return;
 
     const scale = 1.9 / height;
     scene.scale.setScalar(scale);
@@ -156,7 +170,6 @@ export class Player3D {
     const fit = new THREE.Box3().setFromObject(scene);
     scene.position.y -= fit.min.y;
 
-    // Dark glossy metallic override on every non-emissive surface.
     const steel = createDarkSteelMaterial();
     applyV2SurfacePatch(steel, {
       normalKind: 'armor',
@@ -180,7 +193,6 @@ export class Player3D {
       }
     });
 
-    // Auto-match animation clips by case-insensitive substring.
     const clips = gltf.animations ?? [];
     const mixer = new THREE.AnimationMixer(scene);
     this.gltfActions = {
@@ -190,8 +202,7 @@ export class Player3D {
     };
     this.mixer = mixer;
 
-    // Hide the procedural rig and attach the GLB root in its place.
-    this.model.visible = false;
+    this.rig.root.visible = false;
     this.gltfRoot = scene;
     this.group.add(scene);
   }
@@ -211,30 +222,6 @@ export class Player3D {
       }
     }
     return null;
-  }
-
-  private patchCharacterMaterials(root: THREE.Object3D): void {
-    root.traverse((node) => {
-      if (!(node instanceof THREE.Mesh)) return;
-      if (node.userData.isEmissive === true) return;
-      const mats = Array.isArray(node.material) ? node.material : [node.material];
-      for (const mat of mats) {
-        if (this.isEmissive(mat)) continue;
-        if (mat instanceof THREE.MeshPhongMaterial) {
-          applyV2SurfacePatch(mat, {
-            normalKind: 'armor',
-            normalScale: mat.shininess >= 20 ? 1.15 : 0.75,
-            isCharacter: true,
-          });
-        } else if (mat instanceof THREE.MeshStandardMaterial) {
-          applyV2SurfacePatch(mat, {
-            normalKind: 'armor',
-            normalScale: 1.0,
-            isCharacter: true,
-          });
-        }
-      }
-    });
   }
 
   private isEmissive(mat: THREE.Material): boolean {
@@ -258,14 +245,18 @@ export class Player3D {
     dashing: boolean,
     swinging: boolean,
     groundY = 0,
+    swingProgress = 0,
+    parryProgress = 0,
+    dashProgress = 0,
+    staggerProgress = 0,
   ): void {
     this.group.position.set(worldX, groundY, -worldY);
-    this.elapsed += dt;
 
     const speed = Math.hypot(moveX, moveY);
     const moving = speed > 0.05;
+    const prevFacing = this.facingAngle;
 
-    // Smoothly face the aim direction (upper body + sword).
+    // Smoothly face the aim direction (upper body + blade).
     const aimLen = Math.hypot(aimX, aimY);
     if (aimLen > 0.001) {
       const target = Math.atan2(aimX, -aimY);
@@ -275,8 +266,14 @@ export class Player3D {
       this.facingAngle += diff * Math.min(1, dt * 14);
     }
 
-    // Legs orient toward travel when moving, toward aim when idle. The torso is
-    // counter-rotated so the upper body + sword always stay locked on the aim.
+    // Compute signed yaw angular velocity for damped cloak centrifugal trailing.
+    let deltaYaw = this.facingAngle - prevFacing;
+    while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
+    while (deltaYaw < -Math.PI) deltaYaw += Math.PI * 2;
+    const rawTurnRate = dt > 0.0001 ? deltaYaw / dt : 0;
+    this.smoothedTurnRate += (rawTurnRate - this.smoothedTurnRate) * Math.min(1, dt * 12);
+
+    // Legs orient toward travel when moving, toward aim when idle.
     const legsTarget = moving ? Math.atan2(moveX, -moveY) : this.facingAngle;
     let offset = legsTarget - this.facingAngle;
     while (offset > Math.PI) offset -= Math.PI * 2;
@@ -285,91 +282,56 @@ export class Player3D {
 
     // Avoid double-sinking when riverbed elevation already dips below water level (y = 0).
     const sink = wading ? Math.min(0, -0.24 - Math.min(0, groundY)) : 0;
+    this.rig.root.rotation.y = this.facingAngle;
+    this.rig.root.position.y = sink;
 
-    // Smoothly blend locomotion intensity (0 idle -> 1 full stride) so pressing
-    // or releasing WASD never snaps the limbs, and blend the stride bounce in
-    // and out on the same damp instead of popping the hips.
-    const targetMove = moving ? 1 : 0;
-    this.moveBlend += (targetMove - this.moveBlend) * (1 - Math.exp(-12 * dt));
-
-    if (moving) {
-      this.walkPhase += dt * speed * (sprint ? SPRINT_RATE : WALK_RATE);
+    // Select active procedural animation state & normalized progress.
+    let state: RigAnimationState = 'idle';
+    let stateProgress = 0;
+    if (staggerProgress > 0) {
+      state = 'stagger';
+      stateProgress = staggerProgress;
+    } else if (this.parrying || parryProgress > 0) {
+      state = 'parry';
+      stateProgress = parryProgress > 0 ? parryProgress : 0.5;
+    } else if (swinging || swingProgress > 0) {
+      state = 'slash';
+      stateProgress = swingProgress;
+    } else if (dashing) {
+      state = 'dash';
+      stateProgress = dashProgress;
+    } else if (moving) {
+      state = 'run';
+      stateProgress = 0;
     }
 
-    const strideBob = Math.abs(Math.cos(this.walkPhase)) * 0.06;
-    const idleBob = Math.sin(this.elapsed * 2.0) * 0.015;
-    const bob = idleBob * (1 - this.moveBlend) + strideBob * this.moveBlend;
+    const speedRatio = dashing
+      ? 1.55
+      : moving
+        ? Math.min(1.2, speed * (sprint ? 1.05 : 0.62) * (wading ? 0.55 : 1.0))
+        : 0;
 
-    this.applyProceduralPose(dt, sink, bob, moving, speed, dashing);
+    const ap = this.animParams;
+    ap.dt = dt;
+    ap.speedRatio = speedRatio;
+    ap.turnRate = this.smoothedTurnRate;
+    ap.state = state;
+    ap.stateProgress = stateProgress;
+    ap.legsYawOffset = this.legsYaw;
+    this.rig.updateAnimation(ap);
+
     this.updateGltf(dt, moving, swinging, sink);
 
-    // Mirror facing + a gentle idle breath onto the portrait rig so the HUD
-    // portrait stays live.
-    this.portraitModel.rotation.y = this.facingAngle;
-    this.portraitRig.torso.rotation.x =
-      this.torsoBaseRotX + Math.sin(this.elapsed * 2.0) * 0.04;
-    this.portraitRig.hips.position.y =
-      this.hipsBaseY + Math.sin(this.elapsed * 2.0) * 0.015;
-  }
-
-  private applyProceduralPose(
-    dt: number,
-    sink: number,
-    bob: number,
-    moving: boolean,
-    speed: number,
-    dashing: boolean,
-  ): void {
-    this.model.rotation.y = this.facingAngle;
-    this.model.position.y = sink;
-
-    const b = this.moveBlend;
-    const swing = Math.sin(this.walkPhase);
-
-    // Natural gait: thighs swing opposite, knees bend backward during the
-    // recovery lift, elbows bend on the free arm, and the torso/hips
-    // counter-rotate into each stride.
-    const legSwing = swing * LEG_SWING_AMPLITUDE * b;
-    const armSwing = -swing * ARM_SWING_AMPLITUDE * b;
-    const kneeBendL = Math.max(0, -Math.sin(this.walkPhase - 0.35)) * KNEE_BEND_AMPLITUDE * b;
-    const kneeBendR = Math.max(0, Math.sin(this.walkPhase - 0.35)) * KNEE_BEND_AMPLITUDE * b;
-    const elbowBendL = Math.max(0, -Math.sin(this.walkPhase - 0.9)) * ELBOW_BEND_AMPLITUDE * b;
-    const elbowBendR = Math.max(0, Math.sin(this.walkPhase - 0.9)) * ELBOW_BEND_AMPLITUDE * b;
-
-    // Poised athletic idle stance (slight foot / arm offsets).
-    const idleLeg = 0.09 * (1 - b);
-    const idleArm = 0.14 * (1 - b);
-
-    this.rig.hips.position.y = this.hipsBaseY + bob;
-    this.rig.hips.rotation.y = this.legsYaw + swing * HIPS_COUNTER_AMPLITUDE * b;
-    this.rig.torso.rotation.y = -this.legsYaw - swing * TORSO_COUNTER_AMPLITUDE * b;
-
-    this.rig.leftLeg.rotation.x = legSwing + idleLeg;
-    this.rig.rightLeg.rotation.x = -legSwing - idleLeg;
-    this.rig.leftKnee.rotation.x = kneeBendL;
-    this.rig.rightKnee.rotation.x = kneeBendR;
-    if (this.parrying) {
-      // Horizontal guard posture: both arms sweep forward across the front.
-      this.rig.leftArm.rotation.x = -0.7;
-      this.rig.rightArm.rotation.x = -0.78;
-    } else {
-      this.rig.leftArm.rotation.x = armSwing + idleArm;
-      this.rig.rightArm.rotation.x = -armSwing - idleArm;
-    }
-    this.rig.leftElbow.rotation.x = elbowBendL;
-    this.rig.rightElbow.rotation.x = elbowBendR;
-
-    // Torso lean: forward while moving, strongest during a dash, with a slow
-    // idle chest/shoulder breath.
-    const breath = Math.sin(this.elapsed * 2.0) * (moving ? 0 : 0.03);
-    const lean = dashing ? 0.36 : moving ? 0.16 : 0.04;
-    this.torsoLean += (lean + breath - this.torsoLean) * Math.min(1, dt * 10);
-    this.rig.torso.rotation.x = this.torsoBaseRotX + this.torsoLean;
-
-    // Cape flutter: swept back proportionally to speed, strongest during a dash.
-    const capeTarget = dashing ? 0.5 : moving ? speed * 0.14 : 0.06;
-    this.capePitch += (capeTarget - this.capePitch) * Math.min(1, dt * 10);
-    this.rig.cape.rotation.x = this.capeBaseRotX + this.capePitch;
+    // Keep the HUD portrait rig alive with subtle breathing + mirrored facing.
+    this.portraitRig.root.rotation.y = this.facingAngle;
+    const pp = this.portraitAnimParams;
+    pp.dt = dt;
+    pp.speedRatio = 0;
+    pp.turnRate = 0;
+    pp.state = 'idle';
+    pp.stateProgress = 0;
+    pp.legsYawOffset = 0;
+    this.portraitRig.updateAnimation(pp);
   }
 
   private updateGltf(dt: number, moving: boolean, swinging: boolean, sink: number): void {
@@ -378,7 +340,6 @@ export class Player3D {
     this.gltfRoot.rotation.y = this.facingAngle;
     this.gltfRoot.position.y = sink;
 
-    // Latch a short attack window on each new swing so the slash clip plays out.
     if (swinging && !this.wasSwinging) {
       this.attackTimer = Math.max(this.attackTimer, 0.28);
     }
@@ -401,16 +362,24 @@ export class Player3D {
     this.mixer.update(dt);
   }
 
-  public renderPortrait(renderer: THREE.WebGLRenderer, elapsed: number): void {
-    // Throttle the offscreen portrait render + `readRenderTargetPixels` GPU
-    // readback to ~13 Hz. The synchronous readback stalls the GPU pipeline, so
-    // doing it every frame was a key source of movement stutter.
-    if (elapsed - this.lastPortraitTime < 0.075) return;
+  public renderPortrait(
+    renderer: THREE.WebGLRenderer,
+    elapsed: number,
+    hudVisible = true,
+  ): void {
+    if (!hudVisible) return;
+    // Adaptive throttle (~8 Hz when rotating, ~4 Hz idle breathing) so synchronous
+    // GPU readback (`readRenderTargetPixels`) never causes periodic frame-pacing shudder.
+    const turned =
+      Number.isNaN(this.lastPortraitFacing) ||
+      Math.abs(this.facingAngle - this.lastPortraitFacing) > 0.03;
+    const minInterval = turned ? 0.125 : 0.25;
+    if (elapsed - this.lastPortraitTime < minInterval) return;
     this.lastPortraitTime = elapsed;
+    this.lastPortraitFacing = this.facingAngle;
 
     const prevTarget = renderer.getRenderTarget();
-    const prevColor = new THREE.Color();
-    renderer.getClearColor(prevColor);
+    renderer.getClearColor(this.portraitPrevColor);
     const prevAlpha = renderer.getClearAlpha();
 
     renderer.setRenderTarget(this.portraitRT);
@@ -427,7 +396,15 @@ export class Player3D {
     );
 
     renderer.setRenderTarget(prevTarget);
-    renderer.setClearColor(prevColor, prevAlpha);
+    renderer.setClearColor(this.portraitPrevColor, prevAlpha);
+    this.portraitDirty = true;
+  }
+
+  /** Returns true once whenever fresh portrait pixels are ready for the HUD canvas. */
+  public consumePortraitDirty(): boolean {
+    if (!this.portraitDirty) return false;
+    this.portraitDirty = false;
+    return true;
   }
 
   public getPortraitPixels(): Uint8Array {
@@ -440,8 +417,9 @@ export class Player3D {
   }
 
   public dispose(): void {
-    disposeModelTree(this.model);
-    disposeModelTree(this.portraitModel);
+    // Dispose per-instance rig materials ONLY (never the shared cached GPU geometries).
+    this.rig.dispose();
+    this.portraitRig.dispose();
     this.contactShadow.geometry.dispose();
     (this.contactShadow.material as THREE.Material).dispose();
     this.portraitRT.dispose();

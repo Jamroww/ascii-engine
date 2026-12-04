@@ -927,7 +927,11 @@ export class Engine {
       this.camera.updateMatrixWorld(true);
       syncV2SurfacePlayer(this.playerPos, this.camera, this.getPlayerGroundY());
 
-      this.player3D.renderPortrait(this.renderer, elapsed);
+      this.player3D.renderPortrait(
+        this.renderer,
+        elapsed,
+        !this.startScreenActive && !this.deathScreenActive,
+      );
       for (let i = 0; i < this.layers.length; i++) {
         this.layers[i].preRender?.(this.renderer);
       }
@@ -1347,6 +1351,8 @@ export class Engine {
     this.aimY = aimY;
 
     const playerGroundY = this.getPlayerGroundY();
+    this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
+    this.player3D.setParrying(this.parryActiveTimer > 0);
     this.player3D.update(
       dt,
       state.moveX,
@@ -1360,9 +1366,11 @@ export class Engine {
       this.stats.isDashing,
       this.weapon.isSwinging,
       playerGroundY,
+      this.weapon.swingProgress,
+      this.weapon.parryProgress,
+      this.stats.dashProgress,
+      this.stats.staggerProgress,
     );
-    this.weapon.update(dt, aimX, aimY, this.playerPos.x, this.playerPos.y);
-    this.player3D.setParrying(this.parryActiveTimer > 0);
 
     // Enemy AI, sword/enemy hits and projectiles.
     this.enemies.update(dt);
@@ -1430,7 +1438,9 @@ export class Engine {
     hs.bossSubtitle = bossSubtitle;
     hs.bossHpFraction = boss ? boss.hp / boss.maxHp : 0;
     this.hud.update(hs);
-    this.hud.drawPortrait(this.player3D.getPortraitPixels());
+    if (this.player3D.consumePortraitDirty()) {
+      this.hud.drawPortrait(this.player3D.getPortraitPixels());
+    }
   }
 
   /** Aim vector from the mouse cursor (world space), relative to the player (reuses scratch). */

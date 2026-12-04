@@ -37,6 +37,7 @@ export class LevelManager {
   private theme: LevelTheme = getLevelTheme('act1_harbor');
   private readonly engine: Engine;
   private level1World: GeneratedLevel1World | null = null;
+  private interactableCache: PlacedEntity[] = [];
 
   /** Custom levels loaded via the Level Loader (selectable from the UI). */
   private readonly customLevels = new Map<string, LevelData>();
@@ -172,11 +173,19 @@ export class LevelManager {
     return this.level1World?.ruinPads ?? [];
   }
 
-  /** NPCs, poison nodes and light shrines the player can interact with. */
-  public getInteractableEntities(): PlacedEntity[] {
-    return this.data.entities.filter(
-      (e) => e.kind === 'npc' || e.kind === 'node' || e.kind === 'shrine',
-    );
+  /** NPCs, poison nodes and light shrines the player can interact with (cached, zero per-frame allocs). */
+  public getInteractableEntities(): readonly PlacedEntity[] {
+    return this.interactableCache;
+  }
+
+  private refreshInteractableCache(): void {
+    this.interactableCache.length = 0;
+    for (let i = 0; i < this.data.entities.length; i++) {
+      const e = this.data.entities[i];
+      if (e.kind === 'npc' || e.kind === 'node' || e.kind === 'shrine') {
+        this.interactableCache.push(e);
+      }
+    }
   }
 
   /** Mark a poison node visually spent (dimmed) after the player absorbs it. */
@@ -198,6 +207,7 @@ export class LevelManager {
 
   public loadLevel(data: LevelData, announce = true): void {
     this.data = data;
+    this.refreshInteractableCache();
     this.theme = getLevelTheme(data.id);
     // Apply an embedded palette override (Level Exporter) on top of the theme;
     // otherwise use the darkened midnight-navy ink water default for Act 1 Harbor.
@@ -336,7 +346,7 @@ export class LevelManager {
   }
 
   /** Character roots owned by this level (NPC models for ASCII isolation). */
-  public getCharacterObjects(): THREE.Object3D[] {
+  public getCharacterObjects(): readonly THREE.Object3D[] {
     return this.worldModels?.getNpcModels() ?? [];
   }
 
@@ -344,6 +354,7 @@ export class LevelManager {
 
   public addEntity(entity: PlacedEntity): void {
     this.data.entities.push(entity);
+    this.refreshInteractableCache();
     this.applyEntityChange(entity);
   }
 
@@ -351,6 +362,7 @@ export class LevelManager {
     const idx = this.data.entities.findIndex((e) => e.id === id);
     if (idx < 0) return;
     const [removed] = this.data.entities.splice(idx, 1);
+    this.refreshInteractableCache();
     this.applyEntityChange(removed);
   }
 

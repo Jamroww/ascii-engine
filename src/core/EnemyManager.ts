@@ -251,7 +251,15 @@ export class EnemyManager {
     this.updateClashes(dt);
     this.updateShockwaves(dt);
 
-    this.enemies = this.enemies.filter((e) => e.hp > 0);
+    // Compact dead enemies in-place (zero per-frame array allocation).
+    let write = 0;
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (this.enemies[i].hp > 0) {
+        if (write !== i) this.enemies[write] = this.enemies[i];
+        write++;
+      }
+    }
+    this.enemies.length = write;
   }
 
   // --- Spawning --------------------------------------------------------------
@@ -360,13 +368,10 @@ export class EnemyManager {
         this.updateRangedEnemy(enemy, archetype, dt, dist, nx, ny, px, py);
       }
 
-      // Move and settle against trees / buildings / boulders.
+      // Move and settle against trees / buildings / boulders directly in-place (zero allocation).
       enemy.x += (enemy.vx + enemy.kbx) * dt;
       enemy.y += (enemy.vy + enemy.kby) * dt;
-      const pos = { x: enemy.x, y: enemy.y };
-      this.engine.collision.resolve(pos, archetype.radius);
-      enemy.x = pos.x;
-      enemy.y = pos.y;
+      this.engine.collision.resolve(enemy, archetype.radius);
 
       // Friction so lunge / chase velocities ease out instead of sliding forever.
       const friction = Math.exp(-5 * dt);
@@ -1105,8 +1110,9 @@ export class EnemyManager {
   }
 
   private updateProjectiles(dt: number, px: number, py: number): void {
-    const remaining: EnemyProjectile[] = [];
-    for (const p of this.projectiles) {
+    let write = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.life -= dt;
@@ -1127,9 +1133,12 @@ export class EnemyManager {
         }
       }
 
-      if (!consumed) remaining.push(p);
+      if (!consumed) {
+        if (write !== i) this.projectiles[write] = p;
+        write++;
+      }
     }
-    this.projectiles = remaining;
+    this.projectiles.length = write;
   }
 
   /** Reverse a spore orb into a fast friendly projectile along the player aim. */
@@ -1158,15 +1167,17 @@ export class EnemyManager {
   }
 
   private updateFriendlyProjectiles(dt: number): void {
-    const remaining: FriendlyProjectile[] = [];
-    for (const f of this.friendly) {
+    let write = 0;
+    for (let i = 0; i < this.friendly.length; i++) {
+      const f = this.friendly[i];
       f.x += f.vx * dt;
       f.y += f.vy * dt;
       f.life -= dt;
 
       let consumed = f.life <= 0;
       if (!consumed) {
-        for (const enemy of this.enemies) {
+        for (let eIdx = 0; eIdx < this.enemies.length; eIdx++) {
+          const enemy = this.enemies[eIdx];
           if (enemy.roninInvuln !== undefined && enemy.roninInvuln > 0) continue;
           const archetype = AssetRegistry.getEnemyArchetype(enemy.assetId);
           const d = Math.hypot(enemy.x - f.x, enemy.y - f.y);
@@ -1185,9 +1196,12 @@ export class EnemyManager {
         }
       }
 
-      if (!consumed) remaining.push(f);
+      if (!consumed) {
+        if (write !== i) this.friendly[write] = f;
+        write++;
+      }
     }
-    this.friendly = remaining;
+    this.friendly.length = write;
   }
 
   /** Record a bright parry clash at the midpoint between player and enemy. */
@@ -1195,16 +1209,32 @@ export class EnemyManager {
     this.clashes.push({ x: (px + ex) / 2, y: (py + ey) / 2, age: 0 });
   }
 
-  /** Age and retire clash sparks so EnemyLayer can fade their rings. */
+  /** Age and retire clash sparks in-place so EnemyLayer can fade their rings (zero allocs). */
   private updateClashes(dt: number): void {
-    for (const c of this.clashes) c.age += dt;
-    this.clashes = this.clashes.filter((c) => c.age < CLASH_SPARK_DURATION);
+    let write = 0;
+    for (let i = 0; i < this.clashes.length; i++) {
+      const c = this.clashes[i];
+      c.age += dt;
+      if (c.age < CLASH_SPARK_DURATION) {
+        if (write !== i) this.clashes[write] = c;
+        write++;
+      }
+    }
+    this.clashes.length = write;
   }
 
-  /** Age and retire shockwave rings. */
+  /** Age and retire shockwave rings in-place (zero allocs). */
   private updateShockwaves(dt: number): void {
-    for (const s of this.shockwaves) s.age += dt;
-    this.shockwaves = this.shockwaves.filter((s) => s.age < s.life);
+    let write = 0;
+    for (let i = 0; i < this.shockwaves.length; i++) {
+      const s = this.shockwaves[i];
+      s.age += dt;
+      if (s.age < s.life) {
+        if (write !== i) this.shockwaves[write] = s;
+        write++;
+      }
+    }
+    this.shockwaves.length = write;
   }
 
   private hitPlayer(enemy: Enemy, archetype: EnemyArchetype): void {
